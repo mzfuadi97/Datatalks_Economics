@@ -10,6 +10,10 @@ from sklearn.model_selection import TimeSeriesSplit, train_test_split
 from sklearn.impute import SimpleImputer
 import ta
 from scipy import stats
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend
+import matplotlib.pyplot as plt
+import seaborn as sns
 
 logging.basicConfig(
     level=logging.INFO,
@@ -53,7 +57,7 @@ class DataProcessor:
         logger.info(f"Dataset columns: {len(df.columns)}")
 
         # Ensure correct date index
-        if df.index.tz_localize:
+        if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None:
             df.index = df.index.tz_localize(None)
 
         return df
@@ -162,12 +166,16 @@ class DataProcessor:
         logger.info(f"Creating lag features for {len(feature_cols)} features with max lag {max_lag}")
 
         df = df.copy()
-        lagged_dfs = [df]
+        feature_cols = [c for c in feature_cols if c in df.columns]
 
         for lag in range(1, max_lag + 1):
-            lag_df = df[feature_cols].shift(lag).add_suffix(f'_lag_{lag}')
+            if 'symbol' in df.columns:
+                # shift within each symbol so lags never cross symbol boundaries
+                lag_df = df.groupby('symbol', sort=False)[feature_cols].shift(lag)
+            else:
+                lag_df = df[feature_cols].shift(lag)
+            lag_df = lag_df.add_suffix(f'_lag_{lag}')
             df = pd.concat([df, lag_df], axis=1)
-            lagged_dfs.append(lag_df)
 
         lagged_cols = [col for lag in range(1, max_lag + 1) for col in df.columns if f'_lag_{lag}' in col]
 
@@ -195,34 +203,44 @@ class DataProcessor:
         logger.info(f"Creating rolling features for {len(feature_cols)} features")
 
         df = df.copy()
+        has_symbol = 'symbol' in df.columns
+        grp = df.groupby('symbol', sort=False) if has_symbol else None
+
+        def _roll(col: str, window: int, how: str) -> pd.Series:
+            """Causal rolling stat, computed within each symbol when available."""
+            if grp is not None:
+                return grp[col].transform(lambda x: getattr(x.rolling(window), how)())
+            return getattr(df[col].rolling(window), how)()
 
         # Create rolling statistics for key features
-        key_features = ['returns', 'Volume', 'RSI', 'MACD', 'ADX', 'BB_width']
+        key_features = [c for c in ['returns', 'Volume', 'RSI', 'MACD', 'ADX', 'BB_width'] if c in df.columns]
 
         for window in windows:
             for feature in key_features:
-                if feature in df.columns:
-                    df[f'{feature}_roll_mean_{window}'] = df[feature].rolling(window).mean()
-                    df[f'{feature}_roll_std_{window}'] = df[feature].rolling(window).std()
-                    df[f'{feature}_roll_min_{window}'] = df[feature].rolling(window).min()
-                    df[f'{feature}_roll_max_{window}'] = df[feature].rolling(window).max()
+                df[f'{feature}_roll_mean_{window}'] = _roll(feature, window, 'mean')
+                df[f'{feature}_roll_std_{window}'] = _roll(feature, window, 'std')
+                df[f'{feature}_roll_min_{window}'] = _roll(feature, window, 'min')
+                df[f'{feature}_roll_max_{window}'] = _roll(feature, window, 'max')
 
-        # Normalized price features
+        # Normalized price features (per symbol)
         if 'Close' in df.columns:
             for window in windows:
-                df['Close_norm_roll_{window}'] = (
-                    df['Close'].rolling(window).mean() / df['Close']
-                )
-                df['Close_roll_adr_{window}'] = (
-                    (df['Close'].rolling(window).max() - df['Close'].rolling(window).min()) /
-                    df['Close'].rolling(window).mean()
-                )
+                if grp is not None:
+                    roll_mean = grp['Close'].transform(lambda x: x.rolling(window).mean())
+                    roll_min = grp['Close'].transform(lambda x: x.rolling(window).min())
+                    roll_max = grp['Close'].transform(lambda x: x.rolling(window).max())
+                else:
+                    roll_mean = df['Close'].rolling(window).mean()
+                    roll_min = df['Close'].rolling(window).min()
+                    roll_max = df['Close'].rolling(window).max()
+                df[f'Close_norm_roll_{window}'] = roll_mean / df['Close']
+                df[f'Close_roll_adr_{window}'] = (roll_max - roll_min) / roll_mean
 
         # Volume ratio rolling features
         if 'VOLUME_RATIO' in df.columns:
             for window in windows:
-                df['Volume_ratio_roll_mean_{window}'] = df['VOLUME_RATIO'].rolling(window).mean()
-                df['Volume_ratio_roll_std_{window}'] = df['VOLUME_RATIO'].rolling(window).std()
+                df[f'Volume_ratio_roll_mean_{window}'] = _roll('VOLUME_RATIO', window, 'mean')
+                df[f'Volume_ratio_roll_std_{window}'] = _roll('VOLUME_RATIO', window, 'std')
 
         logger.info("Rolling features created")
 
@@ -287,28 +305,41 @@ class DataProcessor:
         logger.info("Adding percentile-based scaling features")
 
         df = df.copy()
+        df = df.sort_values(['symbol', 'date']) if {'symbol', 'date'}.issubset(df.columns) else df
 
         if numeric_cols is None:
             numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
 
+        has_symbol = 'symbol' in df.columns
+        grp = df.groupby('symbol', sort=False) if has_symbol else None
+
+        def _expanding(col: str, how: str) -> pd.Series:
+            """Causal expanding statistic (uses only past data) within each symbol."""
+            if grp is not None:
+                return grp[col].transform(lambda x: getattr(x.expanding(min_periods=1), how)())
+            return getattr(df[col].expanding(min_periods=1), how)()
+
         for col in numeric_cols:
-            if col not in ['symbol', 'target', 'continuous_target']:
-                try:
-                    upper = df[col].quantile(percentile[1])
-                    lower = df[col].quantile(percentile[0])
+            if col not in df.columns or col in ['symbol', 'target', 'continuous_target', 'future_returns']:
+                continue
+            try:
+                exp_mean = _expanding(col, 'mean')
+                exp_std = _expanding(col, 'std').replace(0, np.nan)
 
-                    # Create robust z-score
-                    df[f'{col}_zscore'] = (df[col] - df[col].mean()) / df[col].std()
+                # Robust causal z-score
+                df[f'{col}_zscore'] = (df[col] - exp_mean) / exp_std
 
-                    # Create percentile rank (0-100)
-                    df[f'{col}_percentile'] = (df[col].rank() / len(df) * 100).clip(1, 99)
+                # Causal min-max percentile-like position (0-100)
+                exp_min = _expanding(col, 'min')
+                exp_max = _expanding(col, 'max')
+                span = (exp_max - exp_min).replace(0, np.nan)
+                df[f'{col}_percentile'] = ((df[col] - exp_min) / span * 100).clip(1, 99)
 
-                    # Create boolean features for extreme values
-                    df[f'{col}_is_high_{str(percentile[1])}'] = (df[col] > upper).astype(int)
-                    df[f'{col}_is_low_{str(percentile[0])}'] = (df[col] < lower).astype(int)
-
-                except Exception as e:
-                    logger.warning(f"Could not create scaling features for {col}: {str(e)}")
+                # Boolean features for extreme values vs causal mean/std
+                df[f'{col}_is_high_99'] = (df[col] > (exp_mean + 2 * exp_std)).astype(float)
+                df[f'{col}_is_low_1'] = (df[col] < (exp_mean - 2 * exp_std)).astype(float)
+            except Exception as e:
+                logger.warning(f"Could not create scaling features for {col}: {str(e)}")
 
         logger.info("Scaling features added")
 
@@ -332,6 +363,15 @@ class DataProcessor:
         logger.info("Creating engineering features")
 
         df = df.copy()
+        has_symbol = 'symbol' in df.columns
+
+        def _roll(col: str, window: int, how: str) -> pd.Series:
+            """Causal rolling stat computed per symbol to avoid cross-symbol bleed."""
+            if has_symbol:
+                return df.groupby('symbol', sort=False)[col].transform(
+                    lambda x: getattr(x.rolling(window), how)()
+                )
+            return getattr(df[col].rolling(window), how)()
 
         # Trend strength indicator
         if all(col in df.columns for col in ['ADX', 'MACD', 'returns']):
@@ -340,10 +380,7 @@ class DataProcessor:
 
         # Volatility regimes with volume
         if 'ROLLING_VOL_20' in df.columns and 'VOLUME_RATIO' in df.columns:
-            df['Vol_regime'] = (
-                df['ROLLING_VOL_20'] /
-                df['Volume'].rolling(50).mean()
-            ) * df['VOLUME_RATIO']
+            df['Vol_regime'] = (df['ROLLING_VOL_20'] / _roll('Volume', 50, 'mean')) * df['VOLUME_RATIO']
 
         # Oscillator convergence (RSI relative to MACD)
         if 'RSI' in df.columns and 'MACD' in df.columns:
@@ -379,18 +416,25 @@ class DataProcessor:
         if all(col in df.columns for col in ['RSI', 'MACD_diff']):
             df['Combo_Momentum'] = df['RSI'] + df['MACD_diff']
 
-        # High-Low compression indicator
-        if all(col in df.columns for col in ['High', 'Low', 'Returns']):
+        # High-Low range compression indicator
+        if all(col in df.columns for col in ['High', 'Low', 'Close']):
             span = 14
-            df['HL_Compression'] = (
-                df['High'].rolling(span).min() - df['Low'].rolling(span).max()
-            ) / df['Close'].rolling(span).mean()
+            hi = _roll('High', span, 'max')
+            lo = _roll('Low', span, 'min')
+            df['HL_Compression'] = (hi - lo) / _roll('Close', span, 'mean')
 
-        # VWAP-like feature using volume
+        # Causal VWAP deviation (replaces broken resample-based placeholder)
         if all(col in df.columns for col in ['High', 'Low', 'Close', 'Volume']):
-            df['VWAP_like'] = (
-                resample_vwap(df['High'], df['Low'], df['Close'], df['Volume'], freq='1D')
-            )
+            typical = (df['High'] + df['Low'] + df['Close']) / 3.0
+            tmp = typical * df['Volume']
+            if has_symbol:
+                pv = tmp.groupby(df['symbol'], sort=False).transform(lambda x: x.rolling(14).sum())
+                vol = df.groupby('symbol', sort=False)['Volume'].transform(lambda x: x.rolling(14).sum())
+            else:
+                pv = tmp.rolling(14).sum()
+                vol = df['Volume'].rolling(14).sum()
+            vwap = pv / vol.replace(0, np.nan)
+            df['VWAP_like'] = (df['Close'] - vwap) / vwap
 
         logger.info("Engineering features created")
 
@@ -567,6 +611,253 @@ class DataProcessor:
 
         return df
 
+    def run_correlation_analysis(
+        self,
+        df: pd.DataFrame,
+        target_col: str = 'target',
+        top_n: int = 30,
+        output_dir: str = None
+    ) -> pd.DataFrame:
+        """
+        Run correlation analysis between features and target.
+        
+        Args:
+            df: DataFrame with features and target
+            target_col: Target column name
+            top_n: Number of top correlated features to return
+            output_dir: Directory to save plots
+            
+        Returns:
+            DataFrame with feature correlations to target
+        """
+        logger.info("Running correlation analysis...")
+        
+        # Select numeric features only
+        numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+        
+        # Exclude leakage/target columns
+        exclude_cols = [target_col, 'continuous_target', 'future_returns', 'symbol_encoded', 
+                       'date', 'BENCHMARK_Close', 'BENCHMARK_returns', 'BENCHMARK_log_returns']
+        feature_cols = [c for c in numeric_cols if c not in exclude_cols and not c.startswith('BENCHMARK_')]
+        
+        # Calculate correlations with continuous target (more informative)
+        if 'continuous_target' in df.columns:
+            target_series = df['continuous_target']
+        else:
+            target_series = df[target_col].astype(float)
+        
+        correlations = []
+        for col in feature_cols:
+            try:
+                # Pearson correlation
+                corr = df[col].corr(target_series)
+                # Spearman correlation (rank-based, captures non-linear)
+                spearman = df[col].corr(target_series, method='spearman')
+                correlations.append({
+                    'feature': col,
+                    'pearson_corr': corr,
+                    'spearman_corr': spearman,
+                    'abs_pearson': abs(corr),
+                    'abs_spearman': abs(spearman)
+                })
+            except Exception:
+                continue
+        
+        corr_df = pd.DataFrame(correlations).sort_values('abs_spearman', ascending=False)
+        
+        logger.info(f"Top {top_n} features by |Spearman| correlation with target:")
+        for _, row in corr_df.head(top_n).iterrows():
+            logger.info(f"  {row['feature']}: Pearson={row['pearson_corr']:.4f}, Spearman={row['spearman_corr']:.4f}")
+        
+        # Save correlation matrix heatmap for top features
+        if output_dir:
+            output_path = Path(output_dir)
+            output_path.mkdir(parents=True, exist_ok=True)
+            
+            # Top features correlation matrix
+            top_features = corr_df.head(min(20, len(corr_df)))['feature'].tolist()
+            if len(top_features) > 1:
+                corr_matrix = df[top_features + [target_col]].corr()
+                
+                plt.figure(figsize=(14, 12))
+                mask = np.triu(np.ones_like(corr_matrix, dtype=bool))
+                sns.heatmap(corr_matrix, mask=mask, annot=True, fmt='.2f', 
+                           cmap='RdBu_r', center=0, square=True, 
+                           cbar_kws={'label': 'Correlation'})
+                plt.title(f'Feature Correlation Matrix (Top {len(top_features)} by Target Correlation)')
+                plt.tight_layout()
+                plt.savefig(output_path / 'correlation_matrix_top_features.png', dpi=150, bbox_inches='tight')
+                plt.close()
+                
+                # Feature-target correlation bar plot
+                plt.figure(figsize=(10, 8))
+                top_n_plot = corr_df.head(top_n).iloc[::-1]  # Reverse for horizontal bar
+                colors = ['red' if x < 0 else 'blue' for x in top_n_plot['spearman_corr']]
+                plt.barh(top_n_plot['feature'], top_n_plot['spearman_corr'], color=colors, alpha=0.7)
+                plt.xlabel('Spearman Correlation with Target')
+                plt.title(f'Top {top_n} Features by Spearman Correlation with Target')
+                plt.axvline(x=0, color='black', linewidth=0.5)
+                plt.tight_layout()
+                plt.savefig(output_path / 'feature_target_correlation.png', dpi=150, bbox_inches='tight')
+                plt.close()
+                
+                # Save correlation CSV
+                corr_df.to_csv(output_path / 'feature_target_correlations.csv', index=False)
+                logger.info(f"Saved correlation analysis to {output_path}")
+        
+        return corr_df
+
+    def run_eda_target_analysis(
+        self,
+        df: pd.DataFrame,
+        target_col: str = 'target',
+        output_dir: str = None
+    ) -> dict:
+        """
+        Run exploratory data analysis on target variable.
+        
+        Args:
+            df: DataFrame with target
+            target_col: Target column name
+            output_dir: Directory to save plots
+            
+        Returns:
+            Dictionary with EDA results
+        """
+        logger.info("Running target EDA...")
+        
+        results = {}
+        
+        # Target distribution
+        target_dist = df[target_col].value_counts().sort_index()
+        target_pct = df[target_col].value_counts(normalize=True).sort_index()
+        results['distribution'] = target_dist.to_dict()
+        results['distribution_pct'] = target_pct.to_dict()
+        
+        logger.info(f"Target distribution:\n{target_pct}")
+        
+        # Continuous target stats
+        if 'continuous_target' in df.columns:
+            cont_target = df['continuous_target'].dropna()
+            results['continuous_stats'] = {
+                'mean': float(cont_target.mean()),
+                'std': float(cont_target.std()),
+                'skew': float(cont_target.skew()),
+                'kurtosis': float(cont_target.kurtosis()),
+                'min': float(cont_target.min()),
+                'max': float(cont_target.max()),
+                'q25': float(cont_target.quantile(0.25)),
+                'q50': float(cont_target.quantile(0.50)),
+                'q75': float(cont_target.quantile(0.75)),
+            }
+            logger.info(f"Continuous target stats: mean={cont_target.mean():.4f}, std={cont_target.std():.4f}, skew={cont_target.skew():.4f}")
+        
+        # Target by symbol
+        if 'symbol' in df.columns:
+            target_by_symbol = df.groupby('symbol')[target_col].value_counts(normalize=True).unstack(fill_value=0)
+            results['by_symbol'] = target_by_symbol.to_dict()
+            
+            # Symbols with most "Up" predictions potential
+            if 1 in target_by_symbol.columns:
+                up_pct_by_symbol = target_by_symbol[1].sort_values(ascending=False)
+                results['up_pct_by_symbol'] = up_pct_by_symbol.to_dict()
+                logger.info(f"Top 10 symbols by 'Up' %: {up_pct_by_symbol.head(10).to_dict()}")
+        
+        # Target by month/year (seasonality)
+        if 'date' in df.columns:
+            df_temp = df.copy()
+            df_temp['month'] = df_temp['date'].dt.month
+            df_temp['year'] = df_temp['date'].dt.year
+            
+            target_by_month = df_temp.groupby('month')[target_col].value_counts(normalize=True).unstack(fill_value=0)
+            results['by_month'] = target_by_month.to_dict()
+            
+            target_by_year = df_temp.groupby('year')[target_col].value_counts(normalize=True).unstack(fill_value=0)
+            results['by_year'] = target_by_year.to_dict()
+            
+            logger.info(f"Target by month:\n{target_by_month}")
+        
+        # Return distribution by target class
+        if 'future_returns' in df.columns:
+            returns_by_class = {}
+            for cls in sorted(df[target_col].unique()):
+                cls_returns = df[df[target_col] == cls]['future_returns'].dropna()
+                returns_by_class[int(cls)] = {
+                    'mean': float(cls_returns.mean()),
+                    'std': float(cls_returns.std()),
+                    'count': int(len(cls_returns))
+                }
+            results['returns_by_class'] = returns_by_class
+        
+        # Save plots
+        if output_dir:
+            output_path = Path(output_dir)
+            output_path.mkdir(parents=True, exist_ok=True)
+            
+            # Target distribution pie/bar
+            fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+            
+            # Bar plot
+            target_pct.plot(kind='bar', ax=axes[0], color=['red', 'gray', 'green'])
+            axes[0].set_title('Target Class Distribution')
+            axes[0].set_xlabel('Class (-1=Down, 0=Hold, 1=Up)')
+            axes[0].set_ylabel('Percentage')
+            axes[0].tick_params(axis='x', rotation=0)
+            
+            # Pie chart
+            axes[1].pie(target_pct.values, labels=['Down', 'Hold', 'Up'], 
+                       autopct='%1.1f%%', colors=['red', 'gray', 'green'])
+            axes[1].set_title('Target Class Distribution')
+            
+            plt.tight_layout()
+            plt.savefig(output_path / 'target_distribution.png', dpi=150, bbox_inches='tight')
+            plt.close()
+            
+            # Continuous target histogram
+            if 'continuous_target' in df.columns:
+                plt.figure(figsize=(10, 6))
+                cont_target = df['continuous_target'].dropna()
+                plt.hist(cont_target, bins=100, alpha=0.7, edgecolor='black')
+                plt.axvline(cont_target.mean(), color='red', linestyle='--', label=f'Mean: {cont_target.mean():.4f}')
+                plt.axvline(0, color='black', linestyle='-', linewidth=0.5)
+                plt.xlabel('5-Day Forward Return')
+                plt.ylabel('Frequency')
+                plt.title('Distribution of Continuous Target (5-Day Forward Returns)')
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(output_path / 'continuous_target_distribution.png', dpi=150, bbox_inches='tight')
+                plt.close()
+                
+                # Q-Q plot for normality check
+                from scipy import stats
+                plt.figure(figsize=(8, 6))
+                stats.probplot(cont_target, dist="norm", plot=plt)
+                plt.title('Q-Q Plot: Continuous Target vs Normal Distribution')
+                plt.tight_layout()
+                plt.savefig(output_path / 'continuous_target_qqplot.png', dpi=150, bbox_inches='tight')
+                plt.close()
+            
+            # Target by month (seasonality)
+            if 'date' in df.columns and 'by_month' in results:
+                df_temp = df.copy()
+                df_temp['month'] = df_temp['date'].dt.month
+                monthly_up = df_temp.groupby('month').apply(lambda x: (x[target_col] == 1).mean())
+                
+                plt.figure(figsize=(10, 6))
+                monthly_up.plot(kind='bar', color='green', alpha=0.7)
+                plt.axhline(y=1/3, color='red', linestyle='--', label='Random (33%)')
+                plt.xlabel('Month')
+                plt.ylabel('Probability of Up')
+                plt.title('Seasonality: Probability of Up by Month')
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(output_path / 'target_seasonality_by_month.png', dpi=150, bbox_inches='tight')
+                plt.close()
+            
+            logger.info(f"Saved EDA plots to {output_path}")
+        
+        return results
+
 
 def resample_vwap(high, low, close, volume, freq='1D'):
     """Calculate volume-weighted average price"""
@@ -628,6 +919,54 @@ if __name__ == "__main__":
     df = df.groupby('symbol', group_keys=False).apply(lambda g: g.ffill().bfill())
     df = df.replace([np.inf, -np.inf], np.nan)
     df = df.dropna(subset=['target'])
+
+    # ===== EDA & CORRELATION ANALYSIS =====
+    print("\nRunning EDA and Correlation Analysis...")
+    eda_dir = processed_dir / "eda"
+    eda_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Target EDA
+    eda_results = processor.run_eda_target_analysis(df, target_col='target', output_dir=str(eda_dir))
+    
+    # Correlation analysis
+    corr_df = processor.run_correlation_analysis(df, target_col='target', top_n=30, output_dir=str(eda_dir))
+    
+    # Save EDA results
+    import json
+    with open(eda_dir / 'eda_results.json', 'w') as f:
+        json.dump(eda_results, f, indent=2, default=str)
+    print(f"Saved EDA results to {eda_dir}")
+
+    # ===== FEATURE ENGINEERING =====
+    print("\nEngineering features...")
+    
+    # Select numeric features for lag/rolling
+    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    exclude = ['target', 'continuous_target', 'future_returns', 'date', 'symbol']
+    feature_cols = [c for c in numeric_cols if c not in exclude and not c.startswith('BENCHMARK_')]
+    print(f"Base features for engineering: {len(feature_cols)}")
+    
+    # Lag features (5 lags)
+    df = processor.create_lag_features(df, feature_cols=['Close', 'Volume', 'returns', 'RSI', 'MACD'], max_lag=5)
+    
+    # Rolling features
+    df = processor.create_rolling_features(df, feature_cols=['returns', 'Volume', 'RSI', 'MACD', 'ADX', 'BB_width'])
+    
+    # Scaling features (causal z-score, min-max position, extremes)
+    scale_cols = [c for c in ['returns', 'Volume', 'RSI', 'MACD', 'ADX', 'BB_width',
+                              'ATR', 'ROLLING_VOL_20', 'VOLUME_RATIO'] if c in df.columns]
+    df = processor.add_scaling_features(df, numeric_cols=scale_cols)
+    
+    # Engineered combinations
+    df = processor.create_engineering_features(df)
+    
+    print(f"Shape after feature engineering: {df.shape}")
+
+    # Final cleaning
+    df = df.groupby('symbol', group_keys=False).apply(lambda g: g.ffill().bfill())
+    df = df.replace([np.inf, -np.inf], np.nan)
+    df = df.dropna(subset=['target'])
+    print(f"Final processed shape: {df.shape}")
 
     # Save processed dataset
     output_path = processed_dir / "processed_data.parquet"

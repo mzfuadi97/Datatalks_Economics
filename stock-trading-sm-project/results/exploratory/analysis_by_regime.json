@@ -1,0 +1,82 @@
+{
+  "vix_regime": [
+    {
+      "vix_regime": "Very Low (<15)",
+      "n_samples": 100533.0,
+      "accuracy": 0.5688082520167507,
+      "precision_up": 0.3995427767519564,
+      "recall_up": 0.21964423820572312,
+      "avg_prob_up": 0.25185778737068176,
+      "up_pct_actual": 0.2057831756736594
+    },
+    {
+      "vix_regime": "Low (15-25)",
+      "n_samples": 148241.0,
+      "accuracy": 0.5499220863323911,
+      "precision_up": 0.5167174937621292,
+      "recall_up": 0.22582755779576408,
+      "avg_prob_up": 0.2639145255088806,
+      "up_pct_actual": 0.27837103095634813
+    },
+    {
+      "vix_regime": "Normal (25-40)",
+      "n_samples": 34228.0,
+      "accuracy": 0.6142631763468506,
+      "precision_up": 0.6283324994639411,
+      "recall_up": 0.6691277211143248,
+      "avg_prob_up": 0.37287500500679016,
+      "up_pct_actual": 0.38383779361925907
+    },
+    {
+      "vix_regime": "High (>40)",
+      "n_samples": 3838.0,
+      "accuracy": 0.537519541427827,
+      "precision_up": 0.5440778799351,
+      "recall_up": 0.9800292255236239,
+      "avg_prob_up": 0.6792798638343811,
+      "up_pct_actual": 0.5349140177175612
+    }
+  ],
+  "volatility_regime": [
+    {
+      "vol_quintile": "Q1 (Lowest)",
+      "n_samples": 57368.0,
+      "accuracy": 0.6762655138753312,
+      "precision_up": 0.42083758937691523,
+      "recall_up": 0.049758454106280194,
+      "avg_prob_up": 0.16964679956436157
+    },
+    {
+      "vol_quintile": "Q2",
+      "n_samples": 57368.0,
+      "accuracy": 0.5789464509831265,
+      "precision_up": 0.4448515939904727,
+      "recall_up": 0.09461460525290312,
+      "avg_prob_up": 0.2394031584262848
+    },
+    {
+      "vol_quintile": "Q3",
+      "n_samples": 57368.0,
+      "accuracy": 0.5360131083530888,
+      "precision_up": 0.529442327675788,
+      "recall_up": 0.1933830971659919,
+      "avg_prob_up": 0.2791370451450348
+    },
+    {
+      "vol_quintile": "Q4",
+      "n_samples": 57368.0,
+      "accuracy": 0.520342351136522,
+      "precision_up": 0.5464135021097046,
+      "recall_up": 0.35522273425499235,
+      "avg_prob_up": 0.3175364136695862
+    },
+    {
+      "vol_quintile": "Q5 (Highest)",
+      "n_samples": 57368.0,
+      "accuracy": 0.5086982289778273,
+      "precision_up": 0.5242771201241995,
+      "recall_up": 0.6140558232566597,
+      "avg_prob_up": 0.38551926612854004
+    }
+  ]
+}

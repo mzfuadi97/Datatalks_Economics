@@ -1,5 +1,6 @@
 import pandas as pd
 import numpy as np
+import os
 from datetime import datetime
 from typing import Dict, List, Any, Tuple
 import logging
@@ -16,6 +17,17 @@ except Exception as _e:  # pragma: no cover
     lgb = None
     HAS_LGBM = False
     logging.getLogger(__name__).warning(f"LightGBM unavailable: {_e}")
+
+# Deep Learning imports
+try:
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+    from torch.utils.data import DataLoader, TensorDataset
+    HAS_TORCH = True
+except Exception as _e:
+    HAS_TORCH = False
+    logging.getLogger(__name__).warning(f"PyTorch unavailable: {_e}")
 
 from sklearn.model_selection import GridSearchCV, TimeSeriesSplit, cross_val_score
 from sklearn.metrics import (
@@ -36,6 +48,59 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+
+# PyTorch LSTM/GRU Model Definition
+class LSTMClassifier(nn.Module):
+    """LSTM-based classifier for sequence prediction"""
+    def __init__(self, input_dim: int, hidden_dim: int = 64, num_layers: int = 2, 
+                 num_classes: int = 3, dropout: float = 0.2, bidirectional: bool = True):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
+        self.bidirectional = bidirectional
+        self.num_directions = 2 if bidirectional else 1
+        
+        self.lstm = nn.LSTM(
+            input_dim, hidden_dim, num_layers, 
+            batch_first=True, dropout=dropout, bidirectional=bidirectional
+        )
+        self.dropout = nn.Dropout(dropout)
+        self.fc = nn.Linear(hidden_dim * self.num_directions, num_classes)
+    
+    def forward(self, x):
+        # x shape: (batch, seq_len, input_dim)
+        lstm_out, _ = self.lstm(x)
+        # Take last time step
+        out = lstm_out[:, -1, :]
+        out = self.dropout(out)
+        out = self.fc(out)
+        return out
+
+
+class GRUClassifier(nn.Module):
+    """GRU-based classifier for sequence prediction"""
+    def __init__(self, input_dim: int, hidden_dim: int = 64, num_layers: int = 2,
+                 num_classes: int = 3, dropout: float = 0.2, bidirectional: bool = True):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
+        self.bidirectional = bidirectional
+        self.num_directions = 2 if bidirectional else 1
+        
+        self.gru = nn.GRU(
+            input_dim, hidden_dim, num_layers,
+            batch_first=True, dropout=dropout, bidirectional=bidirectional
+        )
+        self.dropout = nn.Dropout(dropout)
+        self.fc = nn.Linear(hidden_dim * self.num_directions, num_classes)
+    
+    def forward(self, x):
+        gru_out, _ = self.gru(x)
+        out = gru_out[:, -1, :]
+        out = self.dropout(out)
+        out = self.fc(out)
+        return out
 
 
 class MLModelTrainer:
@@ -126,11 +191,17 @@ class MLModelTrainer:
             encoders['symbol'] = le
             feature_cols.append('symbol_encoded')
 
-        # Split data into training and testing. Use a date boundary so that
-        # no single date is shared between train and test.
-        X = df[feature_cols].copy().ffill().bfill()
+        # Causal, per-symbol forward fill only (never bfill: that would leak
+        # future values, and a global ffill would bleed across symbols).
+        X = df[feature_cols].copy()
         y = df[target_col].copy()
+        if 'symbol' in df.columns:
+            X = X.groupby(df['symbol'], sort=False).ffill()
+        X = X.replace([np.inf, -np.inf], np.nan)
+        X = X.fillna(0.0).astype(np.float32)
 
+        # Split train/test on a date boundary so no single date is shared,
+        # preventing leakage between the train and test sets.
         if 'date' in df.columns:
             dates = np.sort(df['date'].unique())
             split_date = dates[int(len(dates) * 0.8)]
@@ -476,6 +547,324 @@ class MLModelTrainer:
 
         return xgb_model
 
+    def train_lstm_classification(
+        self,
+        X_train: pd.DataFrame,
+        y_train: pd.Series,
+        X_test: pd.DataFrame,
+        y_test: pd.Series,
+        sequence_length: int = 20,
+        epochs: int = 10,
+        batch_size: int = 64,
+        hidden_dim: int = 64,
+        learning_rate: float = 0.001,
+    ):
+        """
+        Train LSTM classifier for sequence prediction.
+        
+        Reshapes tabular data into sequences for temporal modeling.
+        """
+        if not HAS_TORCH:
+            logger.warning("PyTorch not available, skipping LSTM")
+            return None
+            
+        logger.info("Training LSTM Classifier")
+
+        # Bound sequence memory/time on large universes
+        max_deep_rows = int(os.getenv('MAX_DEEP_ROWS', '20000'))
+        if len(X_train) > max_deep_rows:
+            X_train = X_train.iloc[-max_deep_rows:]
+            y_train = y_train.iloc[-max_deep_rows:]
+        if len(X_test) > max_deep_rows:
+            X_test = X_test.iloc[-max_deep_rows:]
+            y_test = y_test.iloc[-max_deep_rows:]
+        
+        # Encode labels
+        le = LabelEncoder()
+        y_train_enc = le.fit_transform(y_train)
+        y_test_enc = le.transform(y_test)
+        num_classes = len(le.classes_)
+        
+        # Create sequences
+        def create_sequences(X, y, seq_len):
+            X_seq, y_seq = [], []
+            for i in range(len(X) - seq_len):
+                X_seq.append(X[i:i+seq_len])
+                y_seq.append(y[i+seq_len])
+            return np.array(X_seq), np.array(y_seq)
+        
+        X_train_seq, y_train_seq = create_sequences(X_train.values, y_train_enc, sequence_length)
+        X_test_seq, y_test_seq = create_sequences(X_test.values, y_test_enc, sequence_length)
+        
+        if len(X_train_seq) == 0 or len(X_test_seq) == 0:
+            logger.warning("Not enough data for sequences")
+            return None
+        
+        logger.info(f"Sequence shapes: train {X_train_seq.shape}, test {X_test_seq.shape}")
+        
+        # Convert to tensors
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        X_train_t = torch.FloatTensor(X_train_seq).to(device)
+        y_train_t = torch.LongTensor(y_train_seq).to(device)
+        X_test_t = torch.FloatTensor(X_test_seq).to(device)
+        y_test_t = torch.LongTensor(y_test_seq).to(device)
+        
+        # Data loaders
+        train_dataset = TensorDataset(X_train_t, y_train_t)
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=False)
+        test_dataset = TensorDataset(X_test_t, y_test_t)
+        test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+        
+        # Model
+        input_dim = X_train.shape[1]
+        model = LSTMClassifier(
+            input_dim=input_dim,
+            hidden_dim=hidden_dim,
+            num_layers=2,
+            num_classes=num_classes,
+            dropout=0.2,
+            bidirectional=True
+        ).to(device)
+        
+        criterion = nn.CrossEntropyLoss()
+        optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-5)
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=5, factor=0.5)
+        
+        # Training loop
+        best_val_loss = float('inf')
+        patience_counter = 0
+        best_state = model.state_dict().copy()
+        
+        for epoch in range(epochs):
+            model.train()
+            train_loss = 0
+            for batch_X, batch_y in train_loader:
+                optimizer.zero_grad()
+                outputs = model(batch_X)
+                loss = criterion(outputs, batch_y)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                train_loss += loss.item()
+            
+            # Validation
+            model.eval()
+            val_loss = 0
+            all_preds, all_probs = [], []
+            with torch.no_grad():
+                for batch_X, batch_y in test_loader:
+                    outputs = model(batch_X)
+                    loss = criterion(outputs, batch_y)
+                    val_loss += loss.item()
+                    
+                    probs = torch.softmax(outputs, dim=1)
+                    preds = torch.argmax(probs, dim=1)
+                    all_preds.extend(preds.cpu().numpy())
+                    all_probs.extend(probs.cpu().numpy())
+            
+            avg_train_loss = train_loss / len(train_loader)
+            avg_val_loss = val_loss / len(test_loader)
+            scheduler.step(avg_val_loss)
+            
+            if epoch % 10 == 0 or epoch == epochs - 1:
+                logger.info(f"Epoch {epoch+1}/{epochs}: Train Loss={avg_train_loss:.4f}, Val Loss={avg_val_loss:.4f}")
+            
+            # Early stopping
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                patience_counter = 0
+                best_state = model.state_dict().copy()
+            else:
+                patience_counter += 1
+                if patience_counter >= 10:
+                    logger.info(f"Early stopping at epoch {epoch+1}")
+                    break
+        
+        # Load best model
+        model.load_state_dict(best_state)
+        
+        # Final evaluation
+        model.eval()
+        with torch.no_grad():
+            outputs = model(X_test_t)
+            probs = torch.softmax(outputs, dim=1)
+            preds = torch.argmax(probs, dim=1)
+            y_pred_enc = preds.cpu().numpy()
+            y_prob_all = probs.cpu().numpy()
+        
+        y_pred = le.inverse_transform(y_pred_enc)
+        up_idx = list(le.classes_).index(1) if 1 in le.classes_ else -1
+        y_prob = y_prob_all[:, up_idx] if up_idx >= 0 else np.zeros(len(y_pred))
+        
+        self.label_encoder = le
+        self.models['lstm'] = model
+        self.metrics['lstm'] = self._evaluate_model(
+            y_test.iloc[sequence_length:].reset_index(drop=True),
+            pd.Series(y_pred),
+            pd.Series(y_prob)
+        )
+        
+        logger.info(f"LSTM trained. Test metrics: {self.metrics['lstm']}")
+        return model
+
+    def train_gru_classification(
+        self,
+        X_train: pd.DataFrame,
+        y_train: pd.Series,
+        X_test: pd.DataFrame,
+        y_test: pd.Series,
+        sequence_length: int = 20,
+        epochs: int = 10,
+        batch_size: int = 64,
+        hidden_dim: int = 64,
+        learning_rate: float = 0.001,
+    ):
+        """
+        Train GRU classifier for sequence prediction (lighter than LSTM).
+        """
+        if not HAS_TORCH:
+            logger.warning("PyTorch not available, skipping GRU")
+            return None
+            
+        logger.info("Training GRU Classifier")
+
+        # Bound sequence memory/time on large universes
+        max_deep_rows = int(os.getenv('MAX_DEEP_ROWS', '20000'))
+        if len(X_train) > max_deep_rows:
+            X_train = X_train.iloc[-max_deep_rows:]
+            y_train = y_train.iloc[-max_deep_rows:]
+        if len(X_test) > max_deep_rows:
+            X_test = X_test.iloc[-max_deep_rows:]
+            y_test = y_test.iloc[-max_deep_rows:]
+        
+        # Encode labels
+        le = LabelEncoder()
+        y_train_enc = le.fit_transform(y_train)
+        y_test_enc = le.transform(y_test)
+        num_classes = len(le.classes_)
+        
+        # Create sequences
+        def create_sequences(X, y, seq_len):
+            X_seq, y_seq = [], []
+            for i in range(len(X) - seq_len):
+                X_seq.append(X[i:i+seq_len])
+                y_seq.append(y[i+seq_len])
+            return np.array(X_seq), np.array(y_seq)
+        
+        X_train_seq, y_train_seq = create_sequences(X_train.values, y_train_enc, sequence_length)
+        X_test_seq, y_test_seq = create_sequences(X_test.values, y_test_enc, sequence_length)
+        
+        if len(X_train_seq) == 0 or len(X_test_seq) == 0:
+            logger.warning("Not enough data for sequences")
+            return None
+        
+        logger.info(f"Sequence shapes: train {X_train_seq.shape}, test {X_test_seq.shape}")
+        
+        # Convert to tensors
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        X_train_t = torch.FloatTensor(X_train_seq).to(device)
+        y_train_t = torch.LongTensor(y_train_seq).to(device)
+        X_test_t = torch.FloatTensor(X_test_seq).to(device)
+        y_test_t = torch.LongTensor(y_test_seq).to(device)
+        
+        # Data loaders
+        train_dataset = TensorDataset(X_train_t, y_train_t)
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=False)
+        test_dataset = TensorDataset(X_test_t, y_test_t)
+        test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+        
+        # Model
+        input_dim = X_train.shape[1]
+        model = GRUClassifier(
+            input_dim=input_dim,
+            hidden_dim=hidden_dim,
+            num_layers=2,
+            num_classes=num_classes,
+            dropout=0.2,
+            bidirectional=True
+        ).to(device)
+        
+        criterion = nn.CrossEntropyLoss()
+        optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-5)
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=5, factor=0.5)
+        
+        # Training loop
+        best_val_loss = float('inf')
+        patience_counter = 0
+        best_state = model.state_dict().copy()
+        
+        for epoch in range(epochs):
+            model.train()
+            train_loss = 0
+            for batch_X, batch_y in train_loader:
+                optimizer.zero_grad()
+                outputs = model(batch_X)
+                loss = criterion(outputs, batch_y)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                train_loss += loss.item()
+            
+            # Validation
+            model.eval()
+            val_loss = 0
+            all_preds, all_probs = [], []
+            with torch.no_grad():
+                for batch_X, batch_y in test_loader:
+                    outputs = model(batch_X)
+                    loss = criterion(outputs, batch_y)
+                    val_loss += loss.item()
+                    
+                    probs = torch.softmax(outputs, dim=1)
+                    preds = torch.argmax(probs, dim=1)
+                    all_preds.extend(preds.cpu().numpy())
+                    all_probs.extend(probs.cpu().numpy())
+            
+            avg_train_loss = train_loss / len(train_loader)
+            avg_val_loss = val_loss / len(test_loader)
+            scheduler.step(avg_val_loss)
+            
+            if epoch % 10 == 0 or epoch == epochs - 1:
+                logger.info(f"Epoch {epoch+1}/{epochs}: Train Loss={avg_train_loss:.4f}, Val Loss={avg_val_loss:.4f}")
+            
+            # Early stopping
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                patience_counter = 0
+                best_state = model.state_dict().copy()
+            else:
+                patience_counter += 1
+                if patience_counter >= 10:
+                    logger.info(f"Early stopping at epoch {epoch+1}")
+                    break
+        
+        # Load best model
+        model.load_state_dict(best_state)
+        
+        # Final evaluation
+        model.eval()
+        with torch.no_grad():
+            outputs = model(X_test_t)
+            probs = torch.softmax(outputs, dim=1)
+            preds = torch.argmax(probs, dim=1)
+            y_pred_enc = preds.cpu().numpy()
+            y_prob_all = probs.cpu().numpy()
+        
+        y_pred = le.inverse_transform(y_pred_enc)
+        up_idx = list(le.classes_).index(1) if 1 in le.classes_ else -1
+        y_prob = y_prob_all[:, up_idx] if up_idx >= 0 else np.zeros(len(y_pred))
+        
+        self.label_encoder = le
+        self.models['gru'] = model
+        self.metrics['gru'] = self._evaluate_model(
+            y_test.iloc[sequence_length:].reset_index(drop=True),
+            pd.Series(y_pred),
+            pd.Series(y_prob)
+        )
+        
+        logger.info(f"GRU trained. Test metrics: {self.metrics['gru']}")
+        return model
+
     def train_all_models(
         self,
         X_train: pd.DataFrame,
@@ -504,20 +893,45 @@ class MLModelTrainer:
 
         logger.info(f"Training {len(models_to_train)} models: {models_to_train}")
 
+        # Keep runtime and memory bounded on large universes (>1M rows).
+        # Tree models use the most recent MAX_TRAIN_ROWS rows; deep models a
+        # smaller recent window. Predictions are still generated on ALL rows.
+        max_train_rows = int(os.getenv('MAX_TRAIN_ROWS', '400000'))
+        max_deep_rows = int(os.getenv('MAX_DEEP_ROWS', '20000'))
+
+        def _recent(frame_x, frame_y, cap):
+            if len(frame_x) <= cap:
+                return frame_x, frame_y
+            return frame_x.iloc[-cap:], frame_y.iloc[-cap:]
+
+        X_tree, y_tree = _recent(X_train, y_train, max_train_rows)
+        X_deep, y_deep = _recent(X_train, y_train, max_deep_rows)
+        logger.info(f"Train rows: full={len(X_train):,} tree={len(X_tree):,} deep={len(X_deep):,}")
+
         for model in models_to_train:
             if model == 'decision_tree':
-                self.train_decision_tree_classification(X_train, y_train, X_test, y_test, cv_splits)
+                self.train_decision_tree_classification(X_tree, y_tree, X_test, y_test, cv_splits)
             elif model == 'random_forest':
-                self.train_random_forest_classification(X_train, y_train, X_test, y_test, cv_splits)
+                self.train_random_forest_classification(X_tree, y_tree, X_test, y_test, cv_splits)
             elif model == 'xgboost':
-                self.train_xgboost_classification(X_train, y_train, X_test, y_test, cv_splits)
+                self.train_xgboost_classification(X_tree, y_tree, X_test, y_test, cv_splits)
             elif model == 'lightgbm':
                 if not HAS_LGBM:
                     logger.warning("Skipping LightGBM (not available)")
                     continue
-                self.train_lightgbm_classification(X_train, y_train, X_test, y_test, cv_splits)
+                self.train_lightgbm_classification(X_tree, y_tree, X_test, y_test, cv_splits)
             elif model == 'lightning_boosting':
-                self.train_lightning_boosting(X_train, y_train, X_test, y_test, cv_splits)
+                self.train_lightning_boosting(X_tree, y_tree, X_test, y_test, cv_splits)
+            elif model == 'lstm':
+                if not HAS_TORCH:
+                    logger.warning("Skipping LSTM (PyTorch not available)")
+                    continue
+                self.train_lstm_classification(X_deep, y_deep, X_test, y_test)
+            elif model == 'gru':
+                if not HAS_TORCH:
+                    logger.warning("Skipping GRU (PyTorch not available)")
+                    continue
+                self.train_gru_classification(X_deep, y_deep, X_test, y_test)
 
         logger.info("All models training completed")
 
@@ -585,9 +999,52 @@ class MLModelTrainer:
         return metrics
 
 
-    def predict_full(self, model_name: str, X: pd.DataFrame):
+    def predict_full(self, model_name: str, X: pd.DataFrame, sequence_length: int = 20):
         """Return (pred_class, prob_up, prob_down) in original label space."""
         model = self.models[model_name]
+        
+        # Handle PyTorch models (LSTM/GRU)
+        if model_name in ['lstm', 'gru'] and HAS_TORCH:
+            device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            model.eval()
+            
+            # Create sequences from the full dataset
+            def create_sequences(X, seq_len):
+                X_seq = []
+                for i in range(len(X) - seq_len):
+                    X_seq.append(X[i:i+seq_len])
+                return np.array(X_seq)
+            
+            X_seq = create_sequences(X.values, sequence_length)
+            if len(X_seq) == 0:
+                return np.array([]), np.array([]), np.array([])
+            
+            X_tensor = torch.FloatTensor(X_seq).to(device)
+            with torch.no_grad():
+                outputs = model(X_tensor)
+                probs = torch.softmax(outputs, dim=1).cpu().numpy()
+                preds_enc = torch.argmax(outputs, dim=1).cpu().numpy()
+            
+            # Decode predictions
+            le = self.label_encoder
+            pred = le.inverse_transform(preds_enc)
+            up_idx = list(le.classes_).index(1) if 1 in le.classes_ else -1
+            down_idx = list(le.classes_).index(-1) if -1 in le.classes_ else None
+            
+            prob_up = probs[:, up_idx] if up_idx >= 0 else np.zeros(len(pred))
+            prob_down = probs[:, down_idx] if down_idx is not None else np.zeros(len(pred))
+            
+            # Pad predictions to match original length (first sequence_length rows have no prediction)
+            pred_padded = np.full(len(X), np.nan)
+            prob_up_padded = np.full(len(X), np.nan)
+            prob_down_padded = np.full(len(X), np.nan)
+            pred_padded[sequence_length:] = pred
+            prob_up_padded[sequence_length:] = prob_up
+            prob_down_padded[sequence_length:] = prob_down
+            
+            return pred_padded, prob_up_padded, prob_down_padded
+        
+        # Standard sklearn-style models
         proba = model.predict_proba(X)
         classes = list(model.classes_)
 
@@ -858,8 +1315,13 @@ if __name__ == "__main__":
     y_train = y_train.reset_index(drop=True)
     y_test = y_test.reset_index(drop=True)
 
-    # Train multiple models (use a light subset to keep runtime reasonable)
-    models_to_train = ['decision_tree', 'random_forest', 'xgboost', 'lightgbm']
+    # Train multiple models. Override via env for faster/full runs, e.g.
+    # MODELS_TO_TRAIN=decision_tree,random_forest,xgboost,lightgbm,lstm,gru
+    models_env = os.getenv('MODELS_TO_TRAIN')
+    if models_env:
+        models_to_train = [m.strip() for m in models_env.split(',') if m.strip()]
+    else:
+        models_to_train = ['decision_tree', 'random_forest', 'xgboost', 'lstm', 'gru']
     trainer.train_all_models(X_train, X_test, y_train, y_test,
                              models_to_train=models_to_train, cv_splits=3)
 
@@ -877,11 +1339,20 @@ if __name__ == "__main__":
 
     trainer.save_feature_importance(X_test, y_test, str(models_dir))
 
-    # Build the full feature matrix (same columns as training)
+    # Build the full feature matrix (same columns and causal fill as training)
     feature_cols = X_train.columns.tolist()
-    X_all = df[feature_cols].ffill().bfill().reset_index(drop=True)
+    X_all = df[feature_cols].copy()
+    if 'symbol' in df.columns:
+        X_all = X_all.groupby(df['symbol'], sort=False).ffill()
+    X_all = (X_all
+             .replace([np.inf, -np.inf], np.nan)
+             .fillna(0.0)
+             .astype(np.float32)
+             .reset_index(drop=True))
 
-    pred_class, prob_up, prob_down = trainer.predict_full(best_name, X_all)
+    # Use sequence_length for LSTM/GRU models
+    seq_len = 20 if best_name in ['lstm', 'gru'] else None
+    pred_class, prob_up, prob_down = trainer.predict_full(best_name, X_all, sequence_length=seq_len or 20)
 
     preds = df[['symbol', 'date', 'Close', 'target']].copy().reset_index(drop=True)
     preds['pred_class'] = pred_class
@@ -889,6 +1360,17 @@ if __name__ == "__main__":
     preds['prob_down'] = prob_down
     if 'BENCHMARK_returns' in df.columns:
         preds['BENCHMARK_returns'] = df['BENCHMARK_returns'].values
+
+    # Attach features used by advanced simulation strategies (stop-loss,
+    # RSI/volume entry filters, volatility regimes). Without these, sim4/sim5
+    # silently degrade because the simulator falls back to None.
+    sim_feature_cols = [
+        'RSI', 'MACD', 'VOLUME_RATIO', 'ATR', 'ROLLING_VOL_20', 'BB_width',
+        'MACRO_VIX', 'MACRO_VIX_CHANGE', 'MACRO_YIELD_CURVE_SLOPE',
+    ]
+    for col in sim_feature_cols:
+        if col in df.columns:
+            preds[col] = df[col].values
 
     preds_path = PROCESSED_DIR / "predictions.parquet"
     preds.to_parquet(preds_path)

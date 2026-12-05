@@ -1,0 +1,62 @@
+{
+  "sim1_long_only": {
+    "total_return": 2.1803170647049352,
+    "cagr": 0.6271852748202849,
+    "sharpe": 1.4371515423657666,
+    "sortino": 1.94437706888119,
+    "max_drawdown": -0.2555576187352854,
+    "volatility": 0.3930604330470122,
+    "win_rate": 0.45484949832775917,
+    "benchmark_total_return": 0.3609846435951112,
+    "benchmark_cagr": 0.1384783036568178,
+    "excess_return": 1.819332421109824
+  },
+  "sim2_long_short": {
+    "total_return": 2.7667304631429923,
+    "cagr": 0.7472818297757118,
+    "sharpe": 1.5634700860499582,
+    "sortino": 2.1112977174328558,
+    "max_drawdown": -0.24109211502096128,
+    "volatility": 0.41195024167225097,
+    "win_rate": 0.4882943143812709,
+    "benchmark_total_return": 0.3609846435951112,
+    "benchmark_cagr": 0.1384783036568178,
+    "excess_return": 2.405745819547881
+  },
+  "sim3_iterative": {
+    "total_return": 0.9869653660251527,
+    "cagr": 0.3349867814111247,
+    "sharpe": 1.0110125837013726,
+    "sortino": 1.3804732308480112,
+    "max_drawdown": -0.2712265268383657,
+    "volatility": 0.3450928778974441,
+    "win_rate": 0.4331103678929766,
+    "benchmark_total_return": 0.3609846435951112,
+    "benchmark_cagr": 0.1384783036568178,
+    "excess_return": 0.6259807224300415
+  },
+  "sim4_enhanced": {
+    "total_return": 0.8837876239887681,
+    "cagr": 0.30536524612447224,
+    "sharpe": 1.0503869177758853,
+    "sortino": 1.545359909752534,
+    "max_drawdown": -0.20164999996787225,
+    "volatility": 0.29491201217203844,
+    "win_rate": 0.41471571906354515,
+    "benchmark_total_return": 0.3609846435951112,
+    "benchmark_cagr": 0.1384783036568178,
+    "excess_return": 0.5228029803936569
+  },
+  "sim5_regime_normal": {
+    "total_return": 0.5995669255489535,
+    "cagr": 0.21854951837369763,
+    "sharpe": 0.781950639312604,
+    "sortino": 0.9731778908152883,
+    "max_drawdown": -0.29761210448176656,
+    "volatility": 0.31836872289922147,
+    "win_rate": 0.36622073578595316,
+    "benchmark_total_return": 0.3609846435951112,
+    "benchmark_cagr": 0.1384783036568178,
+    "excess_return": 0.23858228195384235
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "raw_rows": 286840,
+  "symbols": 96,
+  "date_min": "2015-01-02",
+  "date_max": "2026-12-04",
+  "processed_rows": 286840,
+  "processed_columns": 317,
+  "model_features": 309,
+  "target_distribution": {
+    "0": 0.5234,
+    "1": 0.2689,
+    "-1": 0.2077
+  },
+  "training_split": "80/20 by date",
+  "oos_start": "2024-07-19",
+  "models_trained": [
+    "decision_tree",
+    "random_forest",
+    "xgboost",
+    "lstm",
+    "gru"
+  ],
+  "best_model": "xgboost",
+  "macro_source": "Yahoo Finance ^VIX fallback (FRED optional / not installed)"
+}

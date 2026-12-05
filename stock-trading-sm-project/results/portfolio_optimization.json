@@ -1,0 +1,30 @@
+{
+  "equal_weight": {
+    "total_return": 0.49812756211670917,
+    "sharpe": 1.2419507922600055,
+    "max_drawdown": -0.17042771334094442,
+    "volatility": 0.14597122125895562,
+    "top_holdings": "AAPL, ABBV, TMO, TGT, T"
+  },
+  "inverse_volatility": {
+    "total_return": 0.4508100767459666,
+    "sharpe": 1.2447985420243557,
+    "max_drawdown": -0.1541182390064959,
+    "volatility": 0.1333393763718651,
+    "top_holdings": "USMV, XLP, XLV, VTV, EFA"
+  },
+  "max_sharpe": {
+    "total_return": 0.5327114665028376,
+    "sharpe": 0.9750342740363425,
+    "max_drawdown": -0.1712332030026772,
+    "volatility": 0.20660715692973472,
+    "top_holdings": "NVDA, COST, NEM, UNH, MRK"
+  },
+  "min_volatility": {
+    "total_return": 0.5512382985152093,
+    "sharpe": 1.610268366909633,
+    "max_drawdown": -0.09607640021780839,
+    "volatility": 0.11956668541601585,
+    "top_holdings": "XLC, VZ, JNJ, WMT, EFA"
+  }
+}

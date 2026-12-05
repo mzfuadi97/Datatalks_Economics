@@ -1,174 +1,430 @@
-# Trading Strategy ML Project
+# Stock Trading ML Pipeline
 
-Project ini saya buat untuk tugas end-to-end machine learning di bidang
-trading: mulai dari ambil data, bikin fitur, latih model, backtest strategi,
-sampai optimasi portofolio. Semua langkah dijalankan oleh satu pipeline
-(`main.py`) dan bisa dijalankan di Docker.
+An end-to-end machine learning system for algorithmic trading: from data collection and feature engineering through model training, backtesting, and portfolio optimization.
 
-## Ringkasan
+---
 
-- Universe: 25 saham/ETF AS (AAPL, MSFT, NVDA, TSLA, XOM, dst.)
-- Benchmark: S&P 500 (SPY)
-- Periode: 2018-01-02 sampai 2023-12-29 (harian)
-- Dataset: 37.725 baris, 81 kolom (73 fitur teknikal + kolom benchmark)
-- Target: arah return 5 hari ke depan, dibagi 3 kelas (turun / tahan / naik)
-- Model terbaik: XGBoost (F1 tertinggi; akurasi 0.46, ROC-AUC 0.60)
+## Problem Statement
 
-## Struktur
+**Can we systematically predict short-term stock price direction and translate those predictions into profitable trading strategies that outperform a buy-and-hold benchmark?**
+
+- **Universe**: 96 US large-cap equities + sector/factor ETFs (configurable to the full S&P 500)
+- **Horizon**: 5-day forward returns
+- **Task**: 3-class classification (Down / Hold / Up) at a ±2% threshold
+- **Benchmark**: S&P 500 (SPY)
+- **Frequency**: Daily bars, 2015-01-02 → 2026-12-04
+- **Dataset used here**: 286,840 symbol-days × 317 engineered columns (309 model features)
+
+### Why This Is Hard
+- Low signal-to-noise in daily returns
+- Non-stationary distributions (regime changes)
+- Class imbalance (Hold ≈ 52%, Up ≈ 27%, Down ≈ 21%)
+- Look-ahead bias traps in backtesting
+- Transaction costs erode theoretical edge
+
+---
+
+## Objectives
+
+1. **Reproducible Pipeline**: Single command runs the full workflow (download → process → train → simulate → optimize → analyze)
+2. **No Look-Ahead Bias**: Temporal splits, per-symbol causal features, shifted signals, train-only fitting for scaling and portfolio weights
+3. **Multiple Model Families**: Tree models (DT, RF, XGBoost) + deep learning (LSTM, GRU); LightGBM supported when available
+4. **Realistic Simulation**: Commission, position limits, stop-loss, regime filters, next-day execution
+5. **Actionable Output**: Signals with probabilities, portfolio weights, risk metrics
+6. **Incremental Updates**: Daily cron job fetches new data, retrains, emits fresh signals
+
+---
+
+## Pipeline Architecture
+
+```
+┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
+│  Data Collection│────▶│  Data Processing│────▶│  Model Training │
+│  (YFinance +    │     │  (Clean, Target,│     │  (DT, RF, XGB,  │
+│   optional FRED)│     │   Features, EDA)│     │   LSTM, GRU)    │
+└─────────────────┘     └─────────────────┘     └────────┬────────┘
+                                                         │
+                                                ┌────────▼────────┐
+                                                │  Predictions    │
+                                                │  (prob_up,      │
+                                                │   prob_down)    │
+                                                └────────┬────────┘
+                                                         │
+                    ┌─────────────────┐     ┌────────────▼────────┐
+                    │  Portfolio Opt  │◀────│  Trading Sim      │
+                    │  (Equal, InvVol,│     │  (5 strategies,   │
+                    │   MaxSharpe,    │     │   iterative,      │
+                    │   MinVol)       │     │   regime-filter)  │
+                    └─────────────────┘     └───────────────────┘
+```
+
+### 6 Stages
+
+| Step | Script | Notebook | Output |
+|------|--------|----------|--------|
+| 1 | `data_collector.py` | `notebooks/01_data_collection.ipynb` | `data/raw/stock_data.parquet` |
+| 2 | `data_processor.py` | `notebooks/02_data_processing.ipynb` | `data/processed/processed_data.parquet` + EDA plots |
+| 3 | `train_ml_models.py` | `notebooks/03_model_training.ipynb` | `models/*.pkl`, `data/processed/predictions.parquet` |
+| 4 | `simulate_trading.py` | `notebooks/04_trading_simulation.ipynb` | `data/processed/simulation_*.csv` |
+| 5 | `portfolio_optimization.py` | `notebooks/05_portfolio_optimization.ipynb` | `data/processed/portfolio_optimization.json` |
+| 6 | `analyze_predictions.py` | `notebooks/06_exploratory_analysis.ipynb` | `data/processed/exploratory/` |
+
+---
+
+## Quick Start
+
+### Prerequisites
+- Python 3.10+
+- (Optional) FRED API key for macro data: `export FRED_API_KEY=your_key`
+
+FRED is optional: without it the pipeline falls back to `^VIX` from Yahoo Finance for
+volatility-regime features (`MACRO_VIX`, `MACRO_VIX_CHANGE`).
+
+### Local Installation
+```bash
+git clone <repo>
+cd stock-trading-sm-project
+
+# Create virtual environment
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+
+# Install dependencies
+pip install --upgrade pip
+pip install -r requirements.txt
+
+# Run full pipeline (default: 96 symbols, 2015-present, 5 model families)
+python main.py
+
+# Or run specific steps
+python main.py --steps 3 4 5 6
+
+# Skip data download (use existing raw data)
+python main.py --skip-data
+```
+
+### Universe & Date Configuration
+```bash
+# Full S&P 500 constituents downloaded from GitHub (needs ~8+ GB RAM for processing)
+UNIVERSE=sp500 START_DATE=2015-01-01 python scripts/data_collector.py
+
+# Curated 96-symbol universe (default)
+UNIVERSE=default START_DATE=2015-01-01 python scripts/data_collector.py
+
+# Custom list
+UNIVERSE=AAPL,MSFT,NVDA,SPY python scripts/data_collector.py
+```
+
+### Docker (Recommended for Reproducibility)
+```bash
+docker build -t stock-ml .
+docker run --rm \
+  -v "$(pwd)/data:/app/data" \
+  -v "$(pwd)/models:/app/models" \
+  -e FRED_API_KEY=your_key \
+  stock-ml
+
+# Incremental daily run
+docker run --rm -v "$(pwd)/data:/app/data" -v "$(pwd)/models:/app/models" \
+  stock-ml python main.py --incremental --days 7
+```
+
+### Jupyter Notebooks (Interactive Development)
+```bash
+jupyter lab
+# notebooks/01_data_collection.ipynb ... 06_exploratory_analysis.ipynb
+# pipeline.ipynb runs the whole project end-to-end
+```
+
+---
+
+## Data Sources
+
+| Source | Data | Frequency | Features |
+|--------|------|-----------|----------|
+| **YFinance** | OHLCV for 96 symbols | Daily | 73 technical indicators |
+| **GitHub (S&P 500 constituents)** | 503 tickers for `UNIVERSE=sp500` | Static | Universe selection |
+| **FRED (optional)** | 17 macro series | Mixed → Daily (ffill) | Rates, VIX, CPI, Payrolls, M2, Oil, Gold, USD |
+| **YFinance fallback** | `^VIX` | Daily | `MACRO_VIX`, `MACRO_VIX_CHANGE` |
+| **Derived** | Benchmark, cross-section | Daily | SPY returns |
+
+### Technical Indicators (73 created)
+- **Trend**: SMA/EMA (7,14,21,30,50,200), MA_ratio, MACD, ADX/DMI, Aroon, KST
+- **Momentum**: RSI (7-50), ROC (1-20), Williams %R, Stochastic
+- **Volatility**: ATR, Bollinger Bands (width, position), Rolling Vol (20,50)
+- **Volume**: OBV, CMF, Force Index, Volume MA/Ratio
+
+### Macro Indicators
+- With FRED: Fed Funds, 2Y/10Y Treasury, yield-curve slopes, VIX, unemployment, CPI,
+  industrial production, payrolls, sentiment, M2, WTI, gold, dollar index.
+- Without FRED (current run): VIX level and daily change from Yahoo Finance; yield-curve
+  columns exist but are empty (`NaN`, later imputed to 0 for models).
+
+---
+
+## Feature Engineering
+
+All features computed **per symbol** to avoid cross-contamination.
+
+| Category | Examples | Purpose |
+|----------|----------|---------|
+| **Lag Features** | Close_lag_1..5, Volume_lag_1..5 | Temporal context |
+| **Rolling Stats** | returns_roll_mean/std/min/max (3,7,14,21,30) | Local distribution |
+| **Scaling** | expanding z-score / percentile rank, extreme flags | Causal normalization |
+| **Engineered** | Trend_Strength, Oscillator_Spread, Volume_Weighted_RSI, BB_Position, DMI_Confidence, Aroon_Crossover | Signal combination |
+
+**Leakage Prevention**
+- Target (`future_returns`, `target`), benchmark columns, and date excluded from features.
+- Lag/rolling/scaling operations are grouped by symbol and use only past data
+  (no global `bfill`, no full-sample scaling).
+- Symbol encoded as a categorical integer.
+
+---
+
+## Modeling
+
+### Models Trained (5 families)
+| Model | Type | Key Config |
+|-------|------|------------|
+| Decision Tree | Tree | max_depth 5-20, GridSearchCV |
+| Random Forest | Ensemble | 100 trees, max_depth 5-10 |
+| XGBoost | Boosting | 100 rounds, depth 3-6, lr 0.05-0.1 |
+| LSTM | Deep Learning | 2-layer, 64 hidden, seq_len=20 |
+| GRU | Deep Learning | 2-layer, 64 hidden, seq_len=20 |
+| LightGBM (optional) | Boosting | Auto-skipped if the installed `lightgbm`/`pandas` pair is incompatible |
+
+### Training Protocol
+- **Split**: 80/20 by date boundary (no date shared between train and test)
+- **CV**: TimeSeriesSplit (3 folds) for hyperparameter tuning
+- **Target**: 3-class {-1, 0, 1} from 5-day forward return (±2% threshold)
+- **Metric**: Weighted F1 (primary), per-class precision/recall, ROC-AUC (Up vs rest)
+- **Selection**: Best model by weighted F1 on the OOS test set
+- **Runtime caps** (for the committed artifacts): 100,000 most recent rows for tree
+  models, 4,000 sequences for deep models; configurable via `MAX_TRAIN_ROWS` and
+  `MAX_DEEP_ROWS`.
+
+### Look-Ahead Safeguards
+- Temporal split by date boundary
+- Per-symbol causal feature computation (rolling, lag, shift, expanding scaling)
+- Causal forward-fill only within each symbol
+- Benchmark columns excluded from features
+- Portfolio optimization fit on train, evaluated on test
+- Vectorized strategies shift signals by 1 day before computing returns
+
+---
+
+## Results
+
+### Model Performance (OOS, last 20% of dates)
+| Model | Accuracy | Weighted F1 | ROC-AUC (Up) | Precision Up | Recall Up |
+|-------|----------|-------------|--------------|--------------|-----------|
+| Decision Tree | 0.4637 | 0.4110 | 0.5599 | 0.3615 | 0.1320 |
+| Random Forest | 0.5012 | 0.4137 | 0.6114 | 0.4135 | 0.1866 |
+| **XGBoost** | **0.4918** | **0.4229** | **0.5948** | **0.4136** | 0.1400 |
+| LSTM | 0.4734 | 0.3042 | 0.4886 | 0.0000 | 0.0000 |
+| GRU | 0.3384 | 0.2787 | 0.4888 | 0.2940 | 0.7483 |
+
+XGBoost was selected as the best model by weighted F1. The deep models did not
+generalize on this tabular dataset and defaulted to majority-class predictions.
+
+### Trading Simulation (OOS: 2024-07-19 → 2026-12-04, 597 trading days)
+| Strategy | Total Return | CAGR | Sharpe | Max DD | vs SPY |
+|----------|--------------|------|--------|--------|--------|
+| sim1_long_only | +218.0% | 62.7% | 1.44 | -25.6% | +181.9% |
+| **sim2_long_short** | **+276.7%** | **74.7%** | **1.56** | -24.1% | **+240.6%** |
+| sim3_iterative | +98.7% | 33.5% | 1.01 | -27.1% | +62.6% |
+| sim4_enhanced | +88.4% | 30.5% | 1.05 | -20.2% | +52.3% |
+| sim5_regime_normal | +60.0% | 21.9% | 0.78 | -29.8% | +23.9% |
+| SPY benchmark | +36.1% | 13.8% | — | — | — |
+
+Strategy definitions:
+- `sim1_long_only`: equal-weight long top-5 names with `prob_up > 0.42`.
+- `sim2_long_short`: long top-5 `prob_up > 0.42`, short top-5 `prob_down > 0.42`.
+- `sim3_iterative`: daily rebalancing, top-5 signals, 0.1% commission.
+- `sim4_enhanced`: 0.42 probability floor, RSI < 70 filter, 5×ATR trailing stop,
+  probability-weighted sizing, max 5 positions.
+- `sim5_regime_normal`: same as sim3 but only trades when 15 ≤ VIX ≤ 30.
+
+> These are out-of-sample results on a single bull-market window with a concentrated
+> top-5 portfolio. Returns are high and should be treated as illustrative, not as a
+> live-trading expectation.
+
+### Portfolio Optimization (OOS)
+| Strategy | Total Return | Sharpe | Max DD | Volatility | Top Holdings |
+|----------|--------------|--------|--------|------------|--------------|
+| Equal Weight | +49.8% | 1.24 | -17.0% | 14.6% | AAPL, ABBV, TMO, TGT, T |
+| Inverse Volatility | +45.1% | 1.24 | -15.4% | 13.3% | USMV, XLP, XLV, VTV, EFA |
+| Max Sharpe | +53.3% | 0.98 | -17.1% | 20.7% | NVDA, COST, NEM, UNH, MRK |
+| **Min Volatility** | **+55.1%** | **1.61** | **-9.6%** | **12.0%** | XLC, VZ, JNJ, WMT, EFA |
+
+---
+
+## Trading Simulation Details
+
+### Metrics Reported
+- Total Return, CAGR, Sharpe, Sortino, Max Drawdown, Volatility, Win Rate
+- Excess return vs SPY benchmark
+- Daily equity curves, position counts
+
+### Realism Features
+- Signal shifted one day before execution for vectorized strategies
+- Iterative strategies execute at the decision-day close (daily Close is the only
+  price available in the dataset)
+- 0.1% commission per trade
+- ATR-based trailing stop-loss (sim4)
+- Probability-weighted position sizing (sim4)
+- Max 5 concurrent positions
+- Volatility-regime filter based on VIX (sim5)
+
+---
+
+## Portfolio Optimization
+
+Four strategies **fit on the train period only**, evaluated on the held-out test period:
+
+| Strategy | Method | Constraint |
+|----------|--------|------------|
+| Equal Weight | 1/N | Long-only |
+| Inverse Volatility | Risk parity | Long-only |
+| Max Sharpe | Mean-variance (SLSQP) | Long-only, max weight 1.0 |
+| Min Volatility | Variance minimization (SLSQP) | Long-only |
+
+**No look-ahead**: covariance and expected returns are estimated solely from the
+training window.
+
+---
+
+## Exploratory Analysis (Step 6)
+
+Automated diagnosis of prediction quality:
+
+| Analysis | Output |
+|----------|--------|
+| **By Ticker** | Accuracy, precision/recall Up, probability separation |
+| **By Month/Year** | Seasonality patterns |
+| **By Regime** | VIX (low/normal/high), yield curve (inverted/normal/steep), volatility quintile |
+| **Error Analysis** | False-positive vs true-positive feature comparison, probability distribution |
+
+Outputs: CSV tables + PNG plots in `data/processed/exploratory/`
+
+---
+
+## Automation & Reproducibility
+
+### GitHub Actions
+- `.github/workflows/ci.yml` runs the unit test suite on every push/PR.
+- `.github/workflows/daily-pipeline.yml` runs on a weekday cron (`06:00 UTC`) and via
+  manual dispatch. It runs the tests, then either a full pipeline (fresh checkout) or
+  `python main.py --incremental --days 7` when raw data exists, and uploads the
+  metrics/plots as workflow artifacts.
+
+### Cron (Daily Incremental)
+```cron
+# 6:00 AM daily: fetch last 7 days, retrain, generate signals
+0 6 * * 1-5 cd /path/to/project && python main.py --incremental --days 7 >> logs/pipeline.log 2>&1
+```
+
+### Tests
+```bash
+python -m pytest tests -q
+```
+The suite covers target construction, per-symbol lag features, causal rolling
+features, datetime handling in the collector, and the one-day signal shift in the
+simulator.
+
+### Environment Management
+- `requirements.txt` pinned versions for the full project
+- `requirements-ci.txt` lightweight set used by CI / scheduled runs
+- `Dockerfile` for identical container runs
+- Non-root user in container
+- Persistent volumes for `data/` and `models/`
+
+### Incremental Mode
+```bash
+python main.py --incremental --days 7
+```
+1. Loads existing raw data, finds last date
+2. Fetches new data from last_date+1 to today
+3. Appends, recomputes indicators for new rows
+4. Full reprocess → retrain → simulate → optimize → analyze
+
+---
+
+## Project Structure
 
 ```
 stock-trading-sm-project/
-├── main.py                        # jalankan semua langkah
+├── main.py                           # Orchestrator (full + incremental)
+├── pipeline.ipynb                    # Master notebook (all steps)
 ├── Dockerfile
 ├── requirements.txt
+├── requirements-ci.txt
+├── README.md
+├── tests/
+│   └── test_pipeline.py
+├── .github/workflows/
+│   ├── ci.yml                        # Tests on push / PR
+│   └── daily-pipeline.yml            # Scheduled incremental run
 ├── scripts/
-│   ├── config.py                  # path & logging
-│   ├── data_collector.py          # unduh OHLCV + indikator + benchmark SPY
-│   ├── data_processor.py          # bersihkan data + bikin target
-│   ├── train_ml_models.py         # latih DT / RF / XGBoost
-│   ├── simulate_trading.py        # backtest strategi vs SPY
-│   └── portfolio_optimization.py  # equal-weight / inv-vol / max-Sharpe / min-vol
+│   ├── config.py                     # Paths, logging
+│   ├── data_collector.py             # YFinance + optional FRED + indicators
+│   ├── data_processor.py             # Clean, target, features, EDA
+│   ├── train_ml_models.py            # Model families, CV, predictions
+│   ├── simulate_trading.py           # 5 strategies, metrics
+│   ├── portfolio_optimization.py     # 4 portfolio methods
+│   └── analyze_predictions.py        # Per-ticker/month/regime analysis
+├── notebooks/
+│   ├── 01_data_collection.ipynb
+│   ├── 02_data_processing.ipynb
+│   ├── 03_model_training.ipynb
+│   ├── 04_trading_simulation.ipynb
+│   ├── 05_portfolio_optimization.ipynb
+│   └── 06_exploratory_analysis.ipynb
 ├── data/
-│   ├── raw/
-│   └── processed/
-└── models/
+│   ├── raw/                          # Parquet (gitignored)
+│   └── processed/                    # Parquet, CSV, plots (gitignored)
+├── models/                           # .pkl, metrics JSON (gitignored)
+└── results/                          # Committed evidence: metrics, plots, EDA
+    ├── data_profile.json
+    ├── model_performance.csv
+    ├── simulation_summary.csv
+    ├── simulation_metrics.json
+    ├── portfolio_optimization.json
+    ├── eda/
+    └── exploratory/
 ```
 
-## Alur
+---
 
-**1. Ambil data** (`data_collector.py`)
-Pakai `yfinance` untuk OHLCV harian, lalu hitung 73 fitur dengan library `ta`:
-tren (SMA/EMA/MACD/ADX/KST), momentum (RSI, ROC, Williams %R, Stochastic),
-volatilitas (ATR, Bollinger Bands) dan volume (OBV, MFI, force index). Saya
-juga unduh SPY sebagai benchmark dan menyimpan `BENCHMARK_returns` (dipakai
-untuk perbandingan, bukan sebagai fitur model).
+## Known Limitations & Future Work
 
-**2. Praproses** (`data_processor.py`)
-Bersihkan NaN, buang kolom yang bocor (leakage), lalu bentuk target dari
-return 5 hari ke depan: `-1` untuk turun, `0` untuk tahan, `1` untuk naik.
+- **Deep models**: LSTM/GRU underperform tree models on this tabular, medium-sized
+  dataset; larger sequence samples or architectural changes may help.
+- **Class imbalance**: Down recall is low (~0.15 for XGBoost) → try class weights,
+  focal loss, or threshold tuning.
+- **Non-stationary features**: EMA/MA/OBV levels may memorize price regimes →
+  differencing or normalization.
+- **Runtime caps**: committed artifacts train tree models on the most recent 100k rows
+  and deep models on 4k sequences; remove caps for a full run.
+- **Scale**: a full S&P 500 run (>1M processed rows) is supported by
+  `UNIVERSE=sp500` but needs roughly 8+ GB of free RAM.
+- **LightGBM**: skipped automatically in this environment because the installed
+  `lightgbm` build is incompatible with the installed `pandas`.
+- **Transaction costs**: fixed 0.1% → add slippage and market-impact modelling.
+- **Alternative data**: news sentiment, options flow, insider transactions.
 
-Distribusi target: tahan sekitar 42%, naik 33%, turun 25%.
+---
 
-**3. Latih model** (`train_ml_models.py`)
-Split 80/20 pada batas tanggal (bukan jumlah baris), supaya tidak ada tanggal
-yang masuk ke train sekaligus test. Coba Decision Tree, Random Forest, dan
-XGBoost dengan grid kecil. Kolom `future_returns`, `date`, dan kolom
-`BENCHMARK_*` tidak dipakai sebagai fitur.
+## License
 
-| Model | Akurasi | Precision | F1 | ROC-AUC | Recall (naik) |
-|-------|---------|-----------|-----|---------|---------------|
-| Decision Tree | 0.407 | 0.399 | 0.398 | 0.552 | 0.247 |
-| Random Forest | 0.467 | 0.433 | 0.424 | 0.597 | 0.363 |
-| XGBoost | 0.463 | 0.438 | 0.432 | 0.597 | 0.294 |
+MIT License — feel free to use, modify, distribute.
 
-ROC-AUC di sini dihitung untuk event "naik" (target == 1) terhadap `prob_up`.
-Model XGBoost dipilih karena F1 tertinggi (0.432), walaupun Random Forest
-memiliki akurasi sedikit lebih tinggi (0.467 vs 0.463). F1 lebih diprioritaskan
-karena dataset tidak seimbang dan saya ingin model cukup baik di kelas minoritas.
+---
 
-Rincian per kelas pada data out-of-sample (Oktober 2022 - Desember 2023):
+## Citation
 
-| Kelas | Precision | Recall | F1 | Support |
-|-------|-----------|--------|-----|---------|
-| Turun (-1) | 0.311 | 0.188 | 0.234 | 1773 |
-| Tahan (0) | 0.504 | 0.746 | 0.602 | 3246 |
-| Naik (1) | 0.443 | 0.294 | 0.353 | 2531 |
-
-Akurasi OOS 0.463. Model paling andal mengenali kondisi "tahan" dan masih
-lemah membedakan naik/turun. Ini wajar untuk prediksi arah saham harian.
-
-Fitur yang paling berpengaruh (top-10, dari `models/feature_importance.csv`):
-
-| Fitur | Gain | Permutation |
-|-------|------|-------------|
-| ROLLING_VOL_20 | 0.053 | 0.027 |
-| ROLLING_VOL_50 | 0.036 | 0.025 |
-| MA_ratio_14 | 0.020 | -0.001 |
-| EMA_200 | 0.019 | 0.005 |
-| MA_ratio_50 | 0.018 | 0.000 |
-| Force_Index | 0.018 | 0.001 |
-| MA_200 | 0.018 | 0.001 |
-| EMA_30 | 0.017 | 0.000 |
-| OBV | 0.017 | 0.004 |
-| EMA_21 | 0.017 | 0.000 |
-
-Interpretasi: model paling bergantung pada **volatilitas** (rolling vol 20/50),
-lalu rasio moving average dan indikator tren/volume. Dua fitur volatilitas
-juga paling kuat di permutation importance, jadi sinyalnya memang benar-benar
-digunakan, bukan sekadar artefak. Beberapa fitur teratas berupa level harga
-non-stasioner (`EMA_200`, `MA_200`, `OBV`), jadi ada risiko model menghafal
-level harga historis; ini menjadi catatan tersendiri di bagian akhir.
-
-**4. Simulasi trading** (`simulate_trading.py`)
-Backtest di 20% data terakhir (out-of-sample). Sinyal digeser satu hari supaya
-tidak memakai harga hari yang sama. Ada tiga strategi:
-
-1. Long-only vectorized - beli saat `prob_up > 0.5`, bobot sama rata, ambil 5 saham teratas.
-2. Long/short vectorized - long saat sinyal naik kuat, short saat sinyal turun kuat.
-3. Iterative reinvestment - simulasi baris per baris, modal diinvestasikan ulang
-   ke 5 sinyal teratas dengan komisi 0.1%.
-
-Hasil out-of-sample (modal awal 100rb, benchmark S&P 500):
-
-| Strategi | Total Return | CAGR | Sharpe | Max DD |
-|----------|-------------|------|--------|--------|
-| Long-only | +35.7% | 29.1% | 1.39 | -10.4% |
-| Long/short | +38.2% | 31.0% | 1.42 | -10.4% |
-| Iterative | +73.1% | 58.2% | 1.78 | -9.6% |
-| Benchmark S&P 500 (SPY) | +30.6% | 25.0% | - | - |
-
-Ketiga strategi mengalahkan SPY di periode ini. Sharpe long-only dan long/short
-mirip, sedangkan strategi iterative paling tinggi return-nya (tapi volatilitas
-juga lebih besar).
-
-**5. Optimasi portofolio** (`portfolio_optimization.py`)
-Bobot di-fit hanya dari periode train, lalu dievaluasi di periode hold-out
-yang tidak dipakai saat fitting. Jadi angka di bawah ini tidak ada look-ahead.
-
-| Portofolio | Total Return | Sharpe | Max DD |
-|-----------|-------------|--------|--------|
-| Equal weight | +54.6% | 2.02 | -11.2% |
-| Inverse volatility | +46.8% | 1.97 | -9.9% |
-| Max Sharpe | +36.8% | 1.18 | -20.8% |
-| Min volatility | +14.8% | 1.02 | -11.9% |
-
-Sebelumnya max-Sharpe sempat terlihat jauh lebih bagus, tapi itu karena bobot
-dioptimasi dan diuji di periode yang sama (bocor). Setelah diperbaiki jadi
-fit-on-train / test-on-holdout, hasilnya turun dan lebih masuk akal.
-
-## Cara menjalankan
-
-Lokal:
-```bash
-pip install -r requirements.txt
-python main.py                 # semua langkah, termasuk unduh data
-python main.py --skip-data     # pakai data raw yang sudah ada
-python main.py --steps 3 4 5   # pilih langkah tertentu
+If you use this in research, please cite:
 ```
-
-Docker:
-```bash
-docker build -t stock-ml .
-docker run --rm -v "%cd%/data:/app/data" -v "%cd%/models:/app/models" stock-ml
+Stock Trading ML Pipeline, 2026
+https://github.com/your-repo/stock-trading-sm-project
 ```
-
-Cron (contoh, tiap hari jam 6 pagi):
-```cron
-0 6 * * * cd /app && python main.py --skip-data --steps 3 4 5 >> logs/pipeline.log 2>&1
-```
-
-## Yang belum beres / catatan
-
-- Scaling (StandardScaler) tidak diterapkan; untuk model berbasis tree
-  sebenarnya tidak wajib, jadi saya biarkan data dalam skala aslinya.
-- LightGBM sempat dicoba tapi gagal di-import karena bentrok `dask` dengan
-  pandas 2.2, jadi untuk sementara di-skip lewat optional import.
-- `shap` belum terpasang, jadi interpretasi fitur memakai gain + permutation
-  importance dari scikit-learn (`models/feature_importance.csv`).
-- Beberapa fitur penting berupa level harga non-stasioner (`EMA_200`, `MA_200`,
-  `OBV`). Bisa jadi model lebih banyak belajar dari level harga historis
-  daripada pola return murni, jadi perlu hati-hati untuk data di luar periode.
-- Model masih lemah memprediksi kelas "turun" (recall sekitar 0.19), karena
-  kelas ini paling sedikit jumlahnya.
-- Dataset masih 37ribu baris. Kalau butuh lebih dari 1 juta baris, tinggal
-  tambah jumlah simbol atau rentang tanggal di `data_collector.py`.

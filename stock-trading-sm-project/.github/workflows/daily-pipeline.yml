@@ -1,0 +1,73 @@
+name: Daily Trading Pipeline
+
+on:
+  schedule:
+    # Weekdays at 06:00 UTC, after the US market close.
+    - cron: "0 6 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      universe:
+        description: "Universe: default (96 symbols) or sp500"
+        required: false
+        default: "default"
+      start_date:
+        description: "Start date for a full run (YYYY-MM-DD)"
+        required: false
+        default: "2022-01-01"
+      days:
+        description: "Days back for incremental update"
+        required: false
+        default: "7"
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      UNIVERSE: ${{ github.event.inputs.universe || 'default' }}
+      START_DATE: ${{ github.event.inputs.start_date || '2022-01-01' }}
+      MODELS_TO_TRAIN: "decision_tree,random_forest,xgboost"
+      MAX_TRAIN_ROWS: "30000"
+      FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-ci.txt
+
+      - name: Run tests
+        run: python -m pytest tests -q
+
+      - name: Run full or incremental pipeline
+        run: |
+          if [ -f data/raw/stock_data.parquet ]; then
+            echo "Existing raw data found -> incremental update"
+            python main.py --incremental --days "${{ github.event.inputs.days || '7' }}"
+          else
+            echo "No raw data found -> full pipeline"
+            python main.py
+          fi
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-results
+          path: |
+            data/processed/simulation_summary.csv
+            data/processed/simulation_metrics.json
+            data/processed/portfolio_optimization.json
+            data/processed/exploratory/**
+            models/performance_table.csv
+            models/best_model.json
+          if-no-files-found: warn
