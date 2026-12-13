@@ -1,0 +1,37 @@
+{
+  "false_positives": {
+    "count": 20835,
+    "pct_of_all_preds": 0.07263631292706735,
+    "avg_prob_up": 0.4512796700000763,
+    "by_symbol": {
+      "FCX": 826,
+      "MU": 815,
+      "AMD": 806,
+      "TSLA": 710,
+      "NVDA": 679,
+      "NFLX": 597,
+      "NEM": 568,
+      "MPC": 532,
+      "QCOM": 514,
+      "EOG": 500
+    }
+  },
+  "false_negatives": {
+    "count": 52543,
+    "pct_of_all_preds": 0.18317877562404128,
+    "avg_prob_up": 0.2605808675289154,
+    "by_symbol": {
+      "GOOGL": 712,
+      "TXN": 695,
+      "META": 695,
+      "SBUX": 675,
+      "MSFT": 672,
+      "TGT": 668,
+      "C": 663,
+      "HD": 663,
+      "PLD": 658,
+      "AMT": 655
+    }
+  },
+  "feature_comparison_fp_vs_tp": {}
+}

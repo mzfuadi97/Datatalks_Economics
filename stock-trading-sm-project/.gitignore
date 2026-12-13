@@ -8,6 +8,16 @@ data/processed/exploratory/
 models/*.pkl
 models/*.json
 models/*.csv
+!models/best_model.json
+!models/best_params.json
+!models/model_metrics.json
+!models/performance_table.csv
+!models/selection_scores.json
+!models/feature_importance.csv
+
+# Result artifacts (small summary files, committed for evaluation)
+!results/*.csv
+!results/**/*.csv
 
 # Logs
 logs/

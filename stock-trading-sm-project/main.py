@@ -8,6 +8,7 @@ Runs the full algo-trading workflow:
   4. simulate_trading.py      - backtest strategies
   5. portfolio_optimization.py- build optimised portfolios
   6. analyze_predictions.py   - exploratory analysis (per ticker, month, regime)
+  7. generate_latest_signals.py - next-day signals from the latest predictions
 
 Usage:
   python main.py                      # run all steps (full retrain)
@@ -33,6 +34,7 @@ STEP_SCRIPTS = {
     4: "simulate_trading.py",
     5: "portfolio_optimization.py",
     6: "analyze_predictions.py",
+    7: "generate_latest_signals.py",
 }
 
 
@@ -148,7 +150,12 @@ def run_incremental_update(days_back: int = 7) -> bool:
     print("Running exploratory analysis...")
     if not run_step(6):
         return False
-    
+
+    # Latest next-day signals
+    print("Generating latest signals...")
+    if not run_step(7):
+        return False
+
     print("\nIncremental update completed successfully!")
     return True
 
@@ -156,8 +163,8 @@ def run_incremental_update(days_back: int = 7) -> bool:
 def main():
     parser = argparse.ArgumentParser(description="Stock trading ML pipeline")
     parser.add_argument("--steps", nargs="+", type=int,
-                        default=[1, 2, 3, 4, 5, 6],
-                        help="Steps to run (1-6)")
+                        default=[1, 2, 3, 4, 5, 6, 7],
+                        help="Steps to run (1-7)")
     parser.add_argument("--skip-data", action="store_true",
                         help="Skip step 1 if raw data already exists")
     parser.add_argument("--incremental", action="store_true",

@@ -557,8 +557,15 @@ class DataCollector:
             vix_df = self._fetch_vix()
             if vix_df is not None and not vix_df.empty:
                 left = left.merge(vix_df, on='Date', how='left')
-                left['MACRO_VIX'] = left['MACRO_VIX'].ffill().bfill()
-                left['MACRO_VIX_CHANGE'] = left['MACRO_VIX_CHANGE'].ffill().bfill()
+                # Causal fill only: forward-fill within symbol, never copy
+                # a future VIX value into an earlier row.
+                left = left.sort_values(['symbol', 'Date']) if 'symbol' in left.columns else left.sort_values('Date')
+                if 'symbol' in left.columns:
+                    left['MACRO_VIX'] = left.groupby('symbol')['MACRO_VIX'].ffill()
+                    left['MACRO_VIX_CHANGE'] = left.groupby('symbol')['MACRO_VIX_CHANGE'].ffill()
+                else:
+                    left['MACRO_VIX'] = left['MACRO_VIX'].ffill()
+                    left['MACRO_VIX_CHANGE'] = left['MACRO_VIX_CHANGE'].ffill()
             else:
                 left['MACRO_VIX'] = np.nan
                 left['MACRO_VIX_CHANGE'] = np.nan
@@ -599,7 +606,12 @@ class DataCollector:
         ]]
         for col in macro_cols:
             if col in merged.columns:
-                merged[col] = merged.groupby('symbol')[col].ffill().bfill()
+                # Forward-fill only (within symbol when available). Leading
+                # NaNs stay NaN and are imputed causally downstream.
+                if 'symbol' in merged.columns:
+                    merged[col] = merged.groupby('symbol')[col].ffill()
+                else:
+                    merged[col] = merged[col].ffill()
 
         # Prefix macro columns for clarity
         rename_map = {}

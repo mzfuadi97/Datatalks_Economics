@@ -66,10 +66,17 @@ class DataProcessor:
         self,
         df: pd.DataFrame,
         target_horizon: int = 5,
-        upsample_threshold: float = 0.05
+        upsample_threshold: float = 0.02
     ) -> pd.DataFrame:
         """
         Prepare target variable (future returns)
+
+        Rows whose future horizon is not observable yet (the last
+        ``target_horizon`` rows of each series) keep ``future_returns`` as
+        NaN and receive a NaN target. They must be excluded from training
+        and EDA, but are retained in the processed file so the newest rows
+        can still be scored for live signals. Training code drops NaN
+        targets; labelling them Hold would fabricate training examples.
 
         Args:
             df: DataFrame with price data
@@ -97,6 +104,11 @@ class DataProcessor:
 
         # Also keep continuous target for regression
         df['continuous_target'] = df['future_returns']
+
+        # Unobservable horizon -> unlabelled, not Hold. NaN comparisons in
+        # the np.where above would otherwise silently produce 0.
+        df.loc[df['future_returns'].isna(), 'target'] = np.nan
+        df['target'] = df['target'].astype(float)
 
         logger.info("Target distribution:")
         logger.info(df['target'].value_counts(normalize=True))
@@ -530,20 +542,43 @@ class DataProcessor:
 
         missing_before = df.isnull().sum().sum()
 
-        if strategy == 'forward_fill':
-            df = df.ffill()
-            df = df.bfill()
-        elif strategy == 'backward_fill':
-            df = df.bfill()
-            df = df.ffill()
-        elif strategy == 'mean':
-            df = df.fillna(df.mean())
-        elif strategy == 'median':
-            df = df.fillna(df.median())
-        elif callable(strategy):
+        if callable(strategy):
             df = df.apply(strategy)
         else:
-            df = df.ffill().bfill()
+            # Causal imputation only. Backward filling would copy future
+            # values into the past, so every named strategy resolves to a
+            # per-symbol forward fill (expanding statistics for mean/median).
+            if strategy == 'backward_fill':
+                logger.warning("Backward fill is leaky for time series; using forward fill instead.")
+                strategy = 'forward_fill'
+
+            def _causal_fill(group: pd.DataFrame) -> pd.DataFrame:
+                # Never impute label columns: a filled NaN target is a
+                # fabricated label, not missing-feature handling.
+                label_cols = [
+                    c for c in ('target', 'future_returns', 'continuous_target')
+                    if c in group.columns
+                ]
+                saved_labels = group[label_cols].copy()
+                if strategy in ('mean', 'median'):
+                    numeric_cols = [
+                        c for c in group.select_dtypes(include=[np.number]).columns
+                        if c not in label_cols
+                    ]
+                    group = group.copy()
+                    stat = 'mean' if strategy == 'mean' else 'median'
+                    group[numeric_cols] = group[numeric_cols].fillna(
+                        getattr(group[numeric_cols].expanding(min_periods=1), stat)()
+                    )
+                filled = group.ffill()
+                if label_cols:
+                    filled[label_cols] = saved_labels
+                return filled
+
+            if 'symbol' in df.columns:
+                df = df.groupby('symbol', group_keys=False).apply(_causal_fill)
+            else:
+                df = _causal_fill(df)
 
         if fill_value is not None:
             df = df.fillna(fill_value)
@@ -877,7 +912,12 @@ def resample_vwap(high, low, close, volume, freq='1D'):
 
 
 if __name__ == "__main__":
-    from config import RAW_DIR, PROCESSED_DIR
+    from config import (
+        FORBIDDEN_FEATURE_COLS,
+        FORBIDDEN_FEATURE_PREFIXES,
+        RAW_DIR,
+        PROCESSED_DIR,
+    )
 
     processor = DataProcessor()
 
@@ -915,21 +955,33 @@ if __name__ == "__main__":
 
     df = pd.concat(processed_frames, ignore_index=True)
 
-    # Handle missing values (forward/back fill within each symbol)
-    df = df.groupby('symbol', group_keys=False).apply(lambda g: g.ffill().bfill())
+    # Causal forward fill of FEATURE columns only, within symbol. Label
+    # columns are never imputed: forward-filling a NaN tail target would
+    # fabricate a label for rows whose horizon has not happened yet.
+    _label_cols = {'target', 'future_returns', 'continuous_target'}
+
+    def _ffill_features(frame: pd.DataFrame) -> pd.DataFrame:
+        frame = frame.copy()
+        feature_cols_all = [c for c in frame.columns if c not in _label_cols]
+        frame[feature_cols_all] = frame.groupby('symbol')[feature_cols_all].ffill()
+        return frame
+
+    df = _ffill_features(df)
     df = df.replace([np.inf, -np.inf], np.nan)
-    df = df.dropna(subset=['target'])
+    labeled_df = df.dropna(subset=['target', 'future_returns']).copy()
+    print(f"Labeled rows for EDA/training: {len(labeled_df):,} of {len(df):,} "
+          f"({len(df) - len(labeled_df):,} newest rows retained for scoring with NaN target)")
 
     # ===== EDA & CORRELATION ANALYSIS =====
     print("\nRunning EDA and Correlation Analysis...")
     eda_dir = processed_dir / "eda"
     eda_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Target EDA
-    eda_results = processor.run_eda_target_analysis(df, target_col='target', output_dir=str(eda_dir))
-    
-    # Correlation analysis
-    corr_df = processor.run_correlation_analysis(df, target_col='target', top_n=30, output_dir=str(eda_dir))
+
+    # Target EDA (labelled rows only)
+    eda_results = processor.run_eda_target_analysis(labeled_df, target_col='target', output_dir=str(eda_dir))
+
+    # Correlation analysis (labelled rows only)
+    corr_df = processor.run_correlation_analysis(labeled_df, target_col='target', top_n=30, output_dir=str(eda_dir))
     
     # Save EDA results
     import json
@@ -940,10 +992,14 @@ if __name__ == "__main__":
     # ===== FEATURE ENGINEERING =====
     print("\nEngineering features...")
     
-    # Select numeric features for lag/rolling
+    # Select numeric features for lag/rolling using the shared feature
+    # contract (target/future/benchmark columns are never features).
     numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-    exclude = ['target', 'continuous_target', 'future_returns', 'date', 'symbol']
-    feature_cols = [c for c in numeric_cols if c not in exclude and not c.startswith('BENCHMARK_')]
+    feature_cols = [
+        c for c in numeric_cols
+        if c not in FORBIDDEN_FEATURE_COLS
+        and not c.startswith(FORBIDDEN_FEATURE_PREFIXES)
+    ]
     print(f"Base features for engineering: {len(feature_cols)}")
     
     # Lag features (5 lags)
@@ -962,11 +1018,12 @@ if __name__ == "__main__":
     
     print(f"Shape after feature engineering: {df.shape}")
 
-    # Final cleaning
-    df = df.groupby('symbol', group_keys=False).apply(lambda g: g.ffill().bfill())
+    # Final cleaning: causal forward fill per symbol over features only.
+    # Unlabelled newest rows are kept for scoring; the trainer drops them.
+    df = _ffill_features(df)
     df = df.replace([np.inf, -np.inf], np.nan)
-    df = df.dropna(subset=['target'])
-    print(f"Final processed shape: {df.shape}")
+    print(f"Final processed shape: {df.shape} "
+          f"(labeled={int(df['target'].notna().sum()):,}, unlabeled newest={int(df['target'].isna().sum()):,})")
 
     # Save processed dataset
     output_path = processed_dir / "processed_data.parquet"

@@ -1,25 +1,37 @@
 {
-  "raw_rows": 286840,
-  "symbols": 96,
-  "date_min": "2015-01-02",
-  "date_max": "2026-12-04",
-  "processed_rows": 286840,
-  "processed_columns": 317,
-  "model_features": 309,
-  "target_distribution": {
-    "0": 0.5234,
-    "1": 0.2689,
-    "-1": 0.2077
-  },
-  "training_split": "80/20 by date",
-  "oos_start": "2024-07-19",
-  "models_trained": [
-    "decision_tree",
-    "random_forest",
-    "xgboost",
-    "lstm",
-    "gru"
-  ],
-  "best_model": "xgboost",
-  "macro_source": "Yahoo Finance ^VIX fallback (FRED optional / not installed)"
+    "dataset_rows": 287320,
+    "symbols": 96,
+    "columns": 317,
+    "n_features_incl_symbol_encoded": 310,
+    "date_min": "2015-01-02",
+    "date_max": "2026-12-11",
+    "labeled_rows": 286840,
+    "unlabeled_newest_rows": 480,
+    "target_distribution_pct": {
+        "0": 52.24,
+        "1": 26.91,
+        "-1": 20.85
+    },
+    "target_counts": {
+        "0": 149857,
+        "1": 77191,
+        "-1": 59792
+    },
+    "models_trained": [
+        "decision_tree",
+        "gru",
+        "lstm",
+        "random_forest",
+        "xgboost"
+    ],
+    "best_model": "xgboost",
+    "selection_scores_shared_validation": {
+        "decision_tree": 0.4286008996118549,
+        "random_forest": 0.43038046348837206,
+        "xgboost": 0.4352509646912712,
+        "lstm": 0.42863170318320054,
+        "gru": 0.4322517727403092
+    },
+    "macro_source": "Yahoo Finance ^VIX fallback (FRED optional / not installed)",
+    "macro_columns_present": 22
 }

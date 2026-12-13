@@ -142,9 +142,15 @@ class TradingSimulator:
         long_short: bool = False,
         short_threshold: float = 0.5,
         top_n: Optional[int] = None,
+        commission: float = 0.001,
     ) -> Dict[str, Union[pd.DataFrame, Dict]]:
-        """Vectorized portfolio simulation, equal-weight among selected names."""
-        logger.info(f"Vectorized strategy: {signal_column}, threshold={entry_threshold}, long_short={long_short}")
+        """Vectorized portfolio simulation, equal-weight among selected names.
+
+        Signals are executed on the next trading day. A proportional
+        transaction cost is charged on each day's turnover (the sum of
+        absolute weight changes), so entries and exits are both charged.
+        """
+        logger.info(f"Vectorized strategy: {signal_column}, threshold={entry_threshold}, long_short={long_short}, commission={commission}")
 
         up = self.prob_up
         signals = (up > entry_threshold).astype(float)
@@ -166,7 +172,14 @@ class TradingSimulator:
         gross = positions.abs().sum(axis=1)
         weights = positions.div(gross.replace(0, np.nan), axis=0).fillna(0.0)
 
-        strat_ret = (weights * self.returns).sum(axis=1)
+        # Turnover is measured against the previous day's target weights.
+        # The first row has no previous portfolio, so its turnover is the
+        # full initial position (handled by fillna(0) on the shift).
+        prev_weights = weights.shift(1).fillna(0.0)
+        turnover = (weights - prev_weights).abs().sum(axis=1)
+        transaction_cost = commission * turnover
+
+        strat_ret = (weights * self.returns).sum(axis=1) - transaction_cost
         equity = (1 + strat_ret).cumprod() * self.initial_capital
         benchmark_equity = self._benchmark_equity()
 
@@ -176,6 +189,8 @@ class TradingSimulator:
             'benchmark_return': benchmark_equity.pct_change().fillna(0.0),
             'benchmark_equity': benchmark_equity,
             'n_positions': gross,
+            'turnover': turnover,
+            'transaction_cost': transaction_cost,
         })
         metrics = self.calculate_performance_metrics(strat_ret, equity, benchmark_equity)
 
@@ -189,8 +204,10 @@ class TradingSimulator:
     ) -> Dict[str, Union[pd.DataFrame, Dict]]:
         """
         Iterative simulation (row-by-row) with capital reinvestment.
-        Each day, allocate all available cash equally across up to top_n
-        symbols with strong 'up' signals, holding until the signal fades.
+        Signals formed after the close on day t are executed at the close
+        on day t+1, so today's features are never used at today's price.
+        Each execution day, allocate all available cash equally across up
+        to top_n symbols selected by the previous day's signal.
         """
         logger.info(f"Iterative strategy: top_n={top_n}, threshold={entry_threshold}")
 
@@ -212,14 +229,10 @@ class TradingSimulator:
             )
             equity = cash + value_holdings
 
-            if i < len(dates) - 1:
-                next_date = dates[i + 1]
-            else:
-                next_date = date
-
-            if i < len(dates) - 1:
-                # Determine desired holdings based on TODAY's signal
-                row = up.loc[date].dropna()
+            if i > 0:
+                # Execute the PREVIOUS day's signal at today's close.
+                signal_date = dates[i - 1]
+                row = up.loc[signal_date].dropna()
                 selected = row[row > entry_threshold].sort_values(ascending=False).head(top_n).index
 
                 # Sell holdings no longer selected
@@ -265,7 +278,8 @@ class TradingSimulator:
             daily_ret = (equity / prev_equity - 1.0) if prev_equity else 0.0
             prev_equity = equity
             equity_curve.append({'date': date, 'equity': equity, 'strategy_return': daily_ret,
-                                 'n_positions': len(holdings)})
+                                 'n_positions': len(holdings),
+                                 'signal_date': dates[i - 1] if i > 0 else pd.NaT})
 
         daily = pd.DataFrame(equity_curve).set_index('date')
         benchmark_equity = self._benchmark_equity()
@@ -291,8 +305,14 @@ class TradingSimulator:
     ) -> Dict[str, Union[pd.DataFrame, Dict]]:
         """
         Enhanced iterative strategy with:
-        - Custom entry rules: prob_up > min_prob_up AND RSI < rsi_max_entry AND VOLUME_RATIO > volume_ratio_min
-        - ATR-based trailing stop-loss
+        - Custom entry rules evaluated on day t: prob_up > min_prob_up AND
+          RSI < rsi_max_entry AND VOLUME_RATIO > volume_ratio_min (stronger
+          than the threshold, i.e. the filter is inactive when set to 0)
+          AND MACD > 0 when use_macd_filter is enabled
+        - Signals formed on day t are executed at the close on day t+1
+        - ATR-based trailing stop-loss: the stop in force from the previous
+          close is checked against today's close; trailing updates made
+          after today's close only take effect from tomorrow
         - Probability-weighted position sizing (larger positions for higher prob_up)
         - Max concurrent positions limit
         - Dynamic risk management
@@ -321,14 +341,10 @@ class TradingSimulator:
                 px = prices.loc[date, sym]
                 if not np.isnan(px):
                     value_holdings += pos['shares'] * px
-                    
-                    # Update trailing stop-loss
-                    if px > pos['highest_price']:
-                        pos['highest_price'] = px
-                        if atr is not None and not np.isnan(atr.loc[date, sym]):
-                            pos['stop_price'] = px - stop_loss_atr_mult * atr.loc[date, sym]
-                    
-                    # Check stop-loss
+
+                    # Check the stop-loss set at the previous close. The
+                    # trailing stop is intentionally NOT updated with
+                    # today's price/ATR before this check.
                     if px <= pos['stop_price']:
                         # Stop-loss triggered
                         cash += pos['shares'] * px * (1 - commission)
@@ -336,34 +352,29 @@ class TradingSimulator:
                         del holdings[sym]
                         continue
             
-            equity = cash + value_holdings
+            if i > 0:
+                # Execute the PREVIOUS day's signal (and its entry filters,
+                # all known after that close) at today's close.
+                signal_date = dates[i - 1]
+                row = up.loc[signal_date].dropna()
 
-            if i < len(dates) - 1:
-                next_date = dates[i + 1]
-            else:
-                next_date = date
-
-            if i < len(dates) - 1:
-                # Determine desired holdings based on TODAY's signal with custom rules
-                row = up.loc[date].dropna()
-                
-                # Apply custom entry filters
+                # Apply custom entry filters as of the signal date
                 candidates = row[row > min_prob_up].sort_values(ascending=False)
-                
+
                 # RSI filter
                 if rsi is not None:
-                    rsi_vals = rsi.loc[date].dropna()
+                    rsi_vals = rsi.loc[signal_date].dropna()
                     candidates = candidates[candidates.index.isin(rsi_vals[rsi_vals < rsi_max_entry].index)]
-                
+
                 # Volume ratio filter
                 if volume_ratio is not None:
-                    vol_vals = volume_ratio.loc[date].dropna()
+                    vol_vals = volume_ratio.loc[signal_date].dropna()
                     candidates = candidates[candidates.index.isin(vol_vals[vol_vals > volume_ratio_min].index)]
-                
+
                 # MACD filter (positive momentum)
                 macd = getattr(self, 'macd', None)
                 if use_macd_filter and macd is not None:
-                    macd_vals = macd.loc[date].dropna()
+                    macd_vals = macd.loc[signal_date].dropna()
                     candidates = candidates[candidates.index.isin(macd_vals[macd_vals > 0].index)]
                 
                 selected = candidates.head(max_positions).index.tolist()
@@ -400,10 +411,10 @@ class TradingSimulator:
                         if delta_val > 0 and cash >= delta_val:
                             buy_shares = delta_val / px
                             new_shares = cur_shares + buy_shares
-                            # Set initial stop-loss
+                            # Set initial stop-loss from the signal date's ATR
                             stop_px = px
-                            if atr is not None and not np.isnan(atr.loc[date, sym]):
-                                stop_px = px - stop_loss_atr_mult * atr.loc[date, sym]
+                            if atr is not None and sym in atr.columns and not np.isnan(atr.loc[signal_date, sym]):
+                                stop_px = px - stop_loss_atr_mult * atr.loc[signal_date, sym]
                             holdings[sym] = {
                                 'shares': new_shares,
                                 'entry_price': px,
@@ -420,6 +431,17 @@ class TradingSimulator:
                                 del holdings[sym]
                             cash += sell_shares * px * (1 - commission)
 
+            # Update trailing stops AFTER today's trades. Today's close/ATR
+            # are only known now, so the revised stops apply from tomorrow.
+            for sym, pos in holdings.items():
+                px = prices.loc[date, sym]
+                if np.isnan(px):
+                    continue
+                if px > pos['highest_price']:
+                    pos['highest_price'] = px
+                    if atr is not None and sym in atr.columns and not np.isnan(atr.loc[date, sym]):
+                        pos['stop_price'] = px - stop_loss_atr_mult * atr.loc[date, sym]
+
             # recompute equity after trades
             value_holdings = sum(
                 pos['shares'] * prices.loc[date, sym]
@@ -431,7 +453,8 @@ class TradingSimulator:
             prev_equity = equity
             equity_curve.append({
                 'date': date, 'equity': equity, 'strategy_return': daily_ret,
-                'n_positions': len(holdings), 'cash': cash
+                'n_positions': len(holdings), 'cash': cash,
+                'signal_date': dates[i - 1] if i > 0 else pd.NaT
             })
 
         daily = pd.DataFrame(equity_curve).set_index('date')
@@ -455,7 +478,11 @@ class TradingSimulator:
     ) -> Dict[str, Union[pd.DataFrame, Dict]]:
         """
         Regime-filtered strategy: only trade when market conditions are favorable.
-        
+
+        The regime and signal are evaluated after the close on day t and
+        executed at the close on day t+1. If day t's regime disallows
+        trading, existing positions are liquidated at day t+1's close.
+
         Regimes:
         - 'low_vol': VIX < vix_low_threshold (calm markets, trend-following works)
         - 'high_vol': VIX > vix_high_threshold (crisis, mean-reversion works)
@@ -487,27 +514,27 @@ class TradingSimulator:
             )
             equity = cash + value_holdings
 
-            if i < len(dates) - 1:
-                next_date = dates[i + 1]
-            else:
-                next_date = date
+            # Decide from the PREVIOUS close; execute at today's close.
+            trade_allowed = False
+            signal_date = dates[i - 1] if i > 0 else None
+            current_vix = None
+            current_yc = None
+            if signal_date is not None:
+                trade_allowed = True
+                current_vix = vix.loc[signal_date] if vix is not None and signal_date in vix.index else None
+                current_yc = yield_curve.loc[signal_date] if yield_curve is not None and signal_date in yield_curve.index else None
 
-            # Determine current regime
-            trade_allowed = True
-            current_vix = vix.loc[date] if vix is not None and date in vix.index else None
-            current_yc = yield_curve.loc[date] if yield_curve is not None and date in yield_curve.index else None
-            
-            if regime == 'low_vol' and current_vix is not None:
-                trade_allowed = current_vix < vix_low_threshold
-            elif regime == 'high_vol' and current_vix is not None:
-                trade_allowed = current_vix > vix_high_threshold
-            elif regime == 'normal' and current_vix is not None:
-                trade_allowed = vix_low_threshold <= current_vix <= vix_high_threshold
-            elif regime == 'yield_curve_normal' and current_yc is not None:
-                trade_allowed = current_yc > yield_curve_inverted_threshold
-            
-            # If regime doesn't allow trading, liquidate all positions
-            if not trade_allowed and len(holdings) > 0:
+                if regime == 'low_vol' and current_vix is not None:
+                    trade_allowed = current_vix < vix_low_threshold
+                elif regime == 'high_vol' and current_vix is not None:
+                    trade_allowed = current_vix > vix_high_threshold
+                elif regime == 'normal' and current_vix is not None:
+                    trade_allowed = vix_low_threshold <= current_vix <= vix_high_threshold
+                elif regime == 'yield_curve_normal' and current_yc is not None:
+                    trade_allowed = current_yc > yield_curve_inverted_threshold
+
+            # If the signal-date regime disallowed trading, liquidate today.
+            if signal_date is not None and not trade_allowed and len(holdings) > 0:
                 for sym in list(holdings.keys()):
                     px = prices.loc[date, sym]
                     if not np.isnan(px):
@@ -515,9 +542,9 @@ class TradingSimulator:
                     del holdings[sym]
                 logger.debug(f"Regime filter: liquidating all positions on {date} (VIX={current_vix}, YC={current_yc})")
 
-            if i < len(dates) - 1 and trade_allowed:
-                # Normal trading logic
-                row = up.loc[date].dropna()
+            if signal_date is not None and trade_allowed:
+                # Normal trading logic: previous day's signal, today's prices
+                row = up.loc[signal_date].dropna()
                 selected = row[row > entry_threshold].sort_values(ascending=False).head(top_n).index
 
                 for sym in list(holdings.keys()):
@@ -562,7 +589,8 @@ class TradingSimulator:
             prev_equity = equity
             equity_curve.append({
                 'date': date, 'equity': equity, 'strategy_return': daily_ret,
-                'n_positions': len(holdings), 'regime_allowed': trade_allowed
+                'n_positions': len(holdings), 'regime_allowed': trade_allowed,
+                'signal_date': signal_date if signal_date is not None else pd.NaT
             })
 
         daily = pd.DataFrame(equity_curve).set_index('date')
@@ -634,9 +662,10 @@ if __name__ == "__main__":
 
     results = {}
     results['sim1_long_only'] = sim.simulate_vectorized_strategy(
-        entry_threshold=0.42, long_short=False, top_n=5)
+        entry_threshold=0.42, long_short=False, top_n=5, commission=0.001)
     results['sim2_long_short'] = sim.simulate_vectorized_strategy(
-        entry_threshold=0.42, long_short=True, short_threshold=0.42, top_n=5)
+        entry_threshold=0.42, long_short=True, short_threshold=0.42, top_n=5,
+        commission=0.001)
     results['sim3_iterative'] = sim.simulate_iterative_strategy(
         entry_threshold=0.42, top_n=5, commission=0.001)
     
@@ -646,8 +675,8 @@ if __name__ == "__main__":
     results['sim4_enhanced'] = sim.simulate_enhanced_iterative_strategy(
         entry_threshold=0.42, top_n=5, commission=0.001,
         stop_loss_atr_mult=5.0, min_prob_up=0.42, rsi_max_entry=70,
-        volume_ratio_min=0.0, prob_weighted_sizing=True, max_positions=5,
-        use_macd_filter=False)
+        volume_ratio_min=1.0, prob_weighted_sizing=True, max_positions=5,
+        use_macd_filter=True)
     
     # Regime-filtered strategy (trade only in the "normal" VIX band).
     # Low-VIX calm regimes produced too few/weak signals in this universe,

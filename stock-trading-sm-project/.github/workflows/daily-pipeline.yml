@@ -45,6 +45,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-ci.txt
 
+      # Raw data is gitignored, so without a cache every scheduled run on a
+      # fresh runner would be a full download and the incremental branch
+      # below could never trigger. Restore the most recent cached parquet
+      # (prefix match) and save the refreshed file after the run.
+      - name: Restore raw data cache
+        uses: actions/cache@v4
+        with:
+          path: data/raw/stock_data.parquet
+          key: stock-data-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            stock-data-${{ runner.os }}-
+
       - name: Run tests
         run: python -m pytest tests -q
 
@@ -58,6 +70,13 @@ jobs:
             python main.py
           fi
 
+      - name: Save raw data cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/raw/stock_data.parquet
+          key: stock-data-${{ runner.os }}-${{ github.run_id }}
+
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -70,4 +89,7 @@ jobs:
             data/processed/exploratory/**
             models/performance_table.csv
             models/best_model.json
+            models/selection_scores.json
+            results/latest_signals.csv
+            results/latest_signals.md
           if-no-files-found: warn

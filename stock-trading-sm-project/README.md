@@ -12,8 +12,8 @@ An end-to-end machine learning system for algorithmic trading: from data collect
 - **Horizon**: 5-day forward returns
 - **Task**: 3-class classification (Down / Hold / Up) at a ±2% threshold
 - **Benchmark**: S&P 500 (SPY)
-- **Frequency**: Daily bars, 2015-01-02 → 2026-12-04
-- **Dataset used here**: 286,840 symbol-days × 317 engineered columns (309 model features)
+- **Frequency**: Daily bars, 2015-01-02 → 2026-12-11
+- **Dataset used here**: 287,320 symbol-days × 317 engineered columns (310 model features including the encoded symbol)
 
 ### Why This Is Hard
 - Low signal-to-noise in daily returns
@@ -58,7 +58,7 @@ An end-to-end machine learning system for algorithmic trading: from data collect
                     └─────────────────┘     └───────────────────┘
 ```
 
-### 6 Stages
+### 7 Stages
 
 | Step | Script | Notebook | Output |
 |------|--------|----------|--------|
@@ -68,6 +68,7 @@ An end-to-end machine learning system for algorithmic trading: from data collect
 | 4 | `simulate_trading.py` | `notebooks/04_trading_simulation.ipynb` | `data/processed/simulation_*.csv` |
 | 5 | `portfolio_optimization.py` | `notebooks/05_portfolio_optimization.ipynb` | `data/processed/portfolio_optimization.json` |
 | 6 | `analyze_predictions.py` | `notebooks/06_exploratory_analysis.ipynb` | `data/processed/exploratory/` |
+| 7 | `generate_latest_signals.py` | `pipeline.ipynb` (Step 7) | `results/latest_signals.csv/.md` |
 
 ---
 
@@ -93,11 +94,11 @@ source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install --upgrade pip
 pip install -r requirements.txt
 
-# Run full pipeline (default: 96 symbols, 2015-present, 5 model families)
+# Run full pipeline (default: 96 symbols, 2015-present, 6 model families)
 python main.py
 
 # Or run specific steps
-python main.py --steps 3 4 5 6
+python main.py --steps 3 4 5 6 7
 
 # Skip data download (use existing raw data)
 python main.py --skip-data
@@ -198,10 +199,15 @@ All features computed **per symbol** to avoid cross-contamination.
 - **CV**: TimeSeriesSplit (3 folds) for hyperparameter tuning
 - **Target**: 3-class {-1, 0, 1} from 5-day forward return (±2% threshold)
 - **Metric**: Weighted F1 (primary), per-class precision/recall, ROC-AUC (Up vs rest)
-- **Selection**: Best model by weighted F1 on the OOS test set
+- **Selection**: Best model by weighted F1 on ONE shared validation window — the
+  last 15% of training rows, excluded from fitting every model (trees are also
+  grid-searched with TimeSeriesSplit inside the fit portion; deep models use an
+  internal split of the fit portion for early stopping). The OOS test set is used
+  only for final reporting, never for selection; scores are saved in
+  `models/selection_scores.json`.
 - **Runtime caps** (for the committed artifacts): 100,000 most recent rows for tree
-  models, 4,000 sequences for deep models; configurable via `MAX_TRAIN_ROWS` and
-  `MAX_DEEP_ROWS`.
+  models, 20,000 most recent rows for deep models (~18k per-symbol sequences);
+  configurable via `MAX_TRAIN_ROWS` and `MAX_DEEP_ROWS`.
 
 ### Look-Ahead Safeguards
 - Temporal split by date boundary
@@ -209,7 +215,12 @@ All features computed **per symbol** to avoid cross-contamination.
 - Causal forward-fill only within each symbol
 - Benchmark columns excluded from features
 - Portfolio optimization fit on train, evaluated on test
-- Vectorized strategies shift signals by 1 day before computing returns
+- ALL strategies (vectorized and iterative) form signals after day t's close and
+  execute at day t+1's close; trailing stops are checked against the stop set at
+  the previous close
+- Deep-learning sequences are built strictly within each symbol and scaled with
+  train-only statistics; rows whose 5-day horizon has not happened yet carry a
+  NaN target and are excluded from training (but retained for live scoring)
 
 ---
 
@@ -218,30 +229,33 @@ All features computed **per symbol** to avoid cross-contamination.
 ### Model Performance (OOS, last 20% of dates)
 | Model | Accuracy | Weighted F1 | ROC-AUC (Up) | Precision Up | Recall Up |
 |-------|----------|-------------|--------------|--------------|-----------|
-| Decision Tree | 0.4637 | 0.4110 | 0.5599 | 0.3615 | 0.1320 |
-| Random Forest | 0.5012 | 0.4137 | 0.6114 | 0.4135 | 0.1866 |
-| **XGBoost** | **0.4918** | **0.4229** | **0.5948** | **0.4136** | 0.1400 |
-| LSTM | 0.4734 | 0.3042 | 0.4886 | 0.0000 | 0.0000 |
-| GRU | 0.3384 | 0.2787 | 0.4888 | 0.2940 | 0.7483 |
+| Decision Tree | 0.4664 | 0.4163 | 0.5607 | 0.3504 | 0.1748 |
+| Random Forest | 0.4972 | 0.4109 | 0.6122 | 0.4080 | 0.2143 |
+| **XGBoost** | **0.4903** | **0.4184** | **0.6024** | **0.4023** | 0.1475 |
+| LSTM | 0.4101 | 0.3934 | 0.5829 | 0.3766 | 0.2310 |
+| GRU | 0.4359 | 0.4169 | 0.5855 | 0.3980 | 0.2372 |
 
-XGBoost was selected as the best model by weighted F1. The deep models did not
-generalize on this tabular dataset and defaulted to majority-class predictions.
+XGBoost was selected as the best model by weighted F1 on the shared validation
+window (see `models/selection_scores.json`). The deep models (LSTM/GRU) trained
+without error but underperformed the tree models on this largely tabular feature
+set.
 
-### Trading Simulation (OOS: 2024-07-19 → 2026-12-04, 597 trading days)
+### Trading Simulation (OOS: 2024-07-25 → 2026-12-11, 599 trading days)
 | Strategy | Total Return | CAGR | Sharpe | Max DD | vs SPY |
 |----------|--------------|------|--------|--------|--------|
-| sim1_long_only | +218.0% | 62.7% | 1.44 | -25.6% | +181.9% |
-| **sim2_long_short** | **+276.7%** | **74.7%** | **1.56** | -24.1% | **+240.6%** |
-| sim3_iterative | +98.7% | 33.5% | 1.01 | -27.1% | +62.6% |
-| sim4_enhanced | +88.4% | 30.5% | 1.05 | -20.2% | +52.3% |
-| sim5_regime_normal | +60.0% | 21.9% | 0.78 | -29.8% | +23.9% |
-| SPY benchmark | +36.1% | 13.8% | — | — | — |
+| sim1_long_only | +57.5% | 21.0% | 0.70 | -37.9% | +23.0% |
+| sim2_long_short | +32.6% | 12.6% | 0.51 | -31.7% | -1.9% |
+| sim3_iterative | +33.9% | 13.0% | 0.58 | -25.3% | -0.6% |
+| **sim4_enhanced** | **+49.8%** | **18.5%** | **0.82** | **-22.4%** | **+15.3%** |
+| sim5_regime_normal | +36.8% | 14.1% | 0.64 | -26.9% | +2.3% |
+| SPY benchmark | +34.4% | 13.2% | — | — | — |
 
 Strategy definitions:
 - `sim1_long_only`: equal-weight long top-5 names with `prob_up > 0.42`.
 - `sim2_long_short`: long top-5 `prob_up > 0.42`, short top-5 `prob_down > 0.42`.
 - `sim3_iterative`: daily rebalancing, top-5 signals, 0.1% commission.
-- `sim4_enhanced`: 0.42 probability floor, RSI < 70 filter, 5×ATR trailing stop,
+- `sim4_enhanced`: 0.42 probability floor, RSI < 70, VOLUME_RATIO > 1.0 and
+  MACD > 0 entry filters (as of the signal date), 5×ATR trailing stop,
   probability-weighted sizing, max 5 positions.
 - `sim5_regime_normal`: same as sim3 but only trades when 15 ≤ VIX ≤ 30.
 
@@ -252,10 +266,10 @@ Strategy definitions:
 ### Portfolio Optimization (OOS)
 | Strategy | Total Return | Sharpe | Max DD | Volatility | Top Holdings |
 |----------|--------------|--------|--------|------------|--------------|
-| Equal Weight | +49.8% | 1.24 | -17.0% | 14.6% | AAPL, ABBV, TMO, TGT, T |
-| Inverse Volatility | +45.1% | 1.24 | -15.4% | 13.3% | USMV, XLP, XLV, VTV, EFA |
-| Max Sharpe | +53.3% | 0.98 | -17.1% | 20.7% | NVDA, COST, NEM, UNH, MRK |
-| **Min Volatility** | **+55.1%** | **1.61** | **-9.6%** | **12.0%** | XLC, VZ, JNJ, WMT, EFA |
+| Equal Weight | +46.0% | 1.16 | -17.0% | 14.7% | AAPL, ABBV, TMO, TGT, T |
+| Inverse Volatility | +41.3% | 1.15 | -15.4% | 13.4% | USMV, XLP, XLV, VTV, EFA |
+| Max Sharpe | +45.9% | 0.89 | -16.7% | 20.1% | NVDA, COST, NEM, UNH, LMT |
+| **Min Volatility** | **+53.4%** | **1.56** | **-9.6%** | **12.0%** | XLC, VZ, JNJ, WMT, EFA |
 
 ---
 
@@ -267,14 +281,20 @@ Strategy definitions:
 - Daily equity curves, position counts
 
 ### Realism Features
-- Signal shifted one day before execution for vectorized strategies
-- Iterative strategies execute at the decision-day close (daily Close is the only
-  price available in the dataset)
-- 0.1% commission per trade
-- ATR-based trailing stop-loss (sim4)
+- All strategies: signals formed after day t's close execute at day t+1's close
+- 0.1% commission — per trade in iterative strategies, on daily turnover in
+  vectorized strategies (entries and exits both charged)
+- ATR-based trailing stop-loss (sim4), checked against the previous close's stop
 - Probability-weighted position sizing (sim4)
 - Max 5 concurrent positions
 - Volatility-regime filter based on VIX (sim5)
+
+### Latest Signals (Step 7)
+`scripts/generate_latest_signals.py` ranks the newest prediction date and applies
+the sim4 entry filters plus the sim2 short screen, writing
+`results/latest_signals.csv` / `.md`: next-day LONG/SHORT candidates with
+probabilities, filter pass/fail reasons, and ranks. Research signals only — no
+orders are placed.
 
 ---
 
@@ -314,9 +334,11 @@ Outputs: CSV tables + PNG plots in `data/processed/exploratory/`
 ### GitHub Actions
 - `.github/workflows/ci.yml` runs the unit test suite on every push/PR.
 - `.github/workflows/daily-pipeline.yml` runs on a weekday cron (`06:00 UTC`) and via
-  manual dispatch. It runs the tests, then either a full pipeline (fresh checkout) or
-  `python main.py --incremental --days 7` when raw data exists, and uploads the
-  metrics/plots as workflow artifacts.
+  manual dispatch. It runs the tests, restores the cached raw parquet
+  (`actions/cache`) so the incremental branch can actually trigger on a fresh
+  runner, then either a full pipeline (no cache) or
+  `python main.py --incremental --days 7`, saves the refreshed cache, and uploads
+  the metrics/plots (including latest signals) as workflow artifacts.
 
 ### Cron (Daily Incremental)
 ```cron
@@ -328,9 +350,11 @@ Outputs: CSV tables + PNG plots in `data/processed/exploratory/`
 ```bash
 python -m pytest tests -q
 ```
-The suite covers target construction, per-symbol lag features, causal rolling
-features, datetime handling in the collector, and the one-day signal shift in the
-simulator.
+The suite covers target construction (including NaN labels for the unobservable
+horizon), per-symbol lag features, causal rolling features, datetime handling in
+the collector, forbidden-feature exclusion in `prepare_data`, per-symbol DL
+sequence construction, next-day execution and turnover commission in the
+simulator, and latest-signal ranking/filtering.
 
 ### Environment Management
 - `requirements.txt` pinned versions for the full project
@@ -372,7 +396,8 @@ stock-trading-sm-project/
 │   ├── train_ml_models.py            # Model families, CV, predictions
 │   ├── simulate_trading.py           # 5 strategies, metrics
 │   ├── portfolio_optimization.py     # 4 portfolio methods
-│   └── analyze_predictions.py        # Per-ticker/month/regime analysis
+│   ├── analyze_predictions.py        # Per-ticker/month/regime analysis
+│   └── generate_latest_signals.py    # Next-day signals from latest predictions
 ├── notebooks/
 │   ├── 01_data_collection.ipynb
 │   ├── 02_data_processing.ipynb
@@ -390,6 +415,8 @@ stock-trading-sm-project/
     ├── simulation_summary.csv
     ├── simulation_metrics.json
     ├── portfolio_optimization.json
+    ├── latest_signals.csv
+    ├── latest_signals.md
     ├── eda/
     └── exploratory/
 ```
@@ -405,11 +432,14 @@ stock-trading-sm-project/
 - **Non-stationary features**: EMA/MA/OBV levels may memorize price regimes →
   differencing or normalization.
 - **Runtime caps**: committed artifacts train tree models on the most recent 100k rows
-  and deep models on 4k sequences; remove caps for a full run.
+  and deep models on the most recent 20k rows (~18k per-symbol sequences);
+  remove caps for a full run.
 - **Scale**: a full S&P 500 run (>1M processed rows) is supported by
   `UNIVERSE=sp500` but needs roughly 8+ GB of free RAM.
-- **LightGBM**: skipped automatically in this environment because the installed
-  `lightgbm` build is incompatible with the installed `pandas`.
+- **LightGBM**: optional and skipped in the current environment — GridSearchCV
+  fits fail inside the installed `lightgbm` build (`OSError` in
+  `LGBM_DatasetSetField`); the other five families train normally. Pin
+  `lightgbm==4.1.0` with `pandas==2.1.4` (see `requirements.txt`) to enable it.
 - **Transaction costs**: fixed 0.1% → add slippage and market-impact modelling.
 - **Alternative data**: news sentiment, options flow, insider transactions.
 

@@ -1,30 +1,30 @@
 {
   "equal_weight": {
-    "total_return": 0.49812756211670917,
-    "sharpe": 1.2419507922600055,
-    "max_drawdown": -0.17042771334094442,
-    "volatility": 0.14597122125895562,
+    "total_return": 0.4600639828444151,
+    "sharpe": 1.159518514685285,
+    "max_drawdown": -0.17042772096265435,
+    "volatility": 0.14685683154727674,
     "top_holdings": "AAPL, ABBV, TMO, TGT, T"
   },
   "inverse_volatility": {
-    "total_return": 0.4508100767459666,
-    "sharpe": 1.2447985420243557,
-    "max_drawdown": -0.1541182390064959,
-    "volatility": 0.1333393763718651,
+    "total_return": 0.4127537192358943,
+    "sharpe": 1.151695917945449,
+    "max_drawdown": -0.1540996371120097,
+    "volatility": 0.13426802105404387,
     "top_holdings": "USMV, XLP, XLV, VTV, EFA"
   },
   "max_sharpe": {
-    "total_return": 0.5327114665028376,
-    "sharpe": 0.9750342740363425,
-    "max_drawdown": -0.1712332030026772,
-    "volatility": 0.20660715692973472,
-    "top_holdings": "NVDA, COST, NEM, UNH, MRK"
+    "total_return": 0.45865792763074453,
+    "sharpe": 0.8925110472465013,
+    "max_drawdown": -0.16721360720747724,
+    "volatility": 0.2006332661125224,
+    "top_holdings": "NVDA, COST, NEM, UNH, LMT"
   },
   "min_volatility": {
-    "total_return": 0.5512382985152093,
-    "sharpe": 1.610268366909633,
-    "max_drawdown": -0.09607640021780839,
-    "volatility": 0.11956668541601585,
+    "total_return": 0.533718407346661,
+    "sharpe": 1.5630291392187472,
+    "max_drawdown": -0.09616513716303488,
+    "volatility": 0.11994695830474793,
     "top_holdings": "XLC, VZ, JNJ, WMT, EFA"
   }
 }
